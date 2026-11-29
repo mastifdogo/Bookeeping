@@ -108,7 +108,14 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        /** Rename an organization (admin of the main books) */
+        /**
+         * Rename an organization, or archive the main books (admin of the main books)
+         * @description `archived` is for the main books (organization 1) only. Archived, they
+         *     leave everyone's list of books and no session opens in them; their
+         *     data stays, and so do the users' roles in them (their admins still
+         *     run the server). 409 while an active user of the main books has no
+         *     other organization to open.
+         */
         patch: operations["updateOrganization"];
         trace?: never;
     };
@@ -2454,6 +2461,8 @@ export interface components {
         Organization: {
             /** @description 1 is the main books */
             id: number;
+            /** @description The main books only: hidden from everyone's list of books, data kept */
+            archived: boolean;
             name: string;
             kind: components["schemas"]["OrgKind"];
             /**
@@ -4010,7 +4019,9 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": {
-                    name: string;
+                    name?: string;
+                    /** @description The main books only */
+                    archived?: boolean;
                 };
             };
         };
@@ -4025,6 +4036,7 @@ export interface operations {
                 };
             };
             404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
             422: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };

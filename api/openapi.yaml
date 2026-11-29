@@ -203,7 +203,13 @@ paths:
     patch:
       tags: [Users]
       operationId: updateOrganization
-      summary: Rename an organization (admin of the main books)
+      summary: Rename an organization, or archive the main books (admin of the main books)
+      description: |
+        `archived` is for the main books (organization 1) only. Archived, they
+        leave everyone's list of books and no session opens in them; their
+        data stays, and so do the users' roles in them (their admins still
+        run the server). 409 while an active user of the main books has no
+        other organization to open.
       parameters:
         - { name: orgId, in: path, required: true, schema: { type: integer } }
       requestBody:
@@ -213,9 +219,10 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [name]
+              minProperties: 1
               properties:
                 name: { type: string, minLength: 1, maxLength: 100 }
+                archived: { type: boolean, description: The main books only }
       responses:
         '200':
           description: OK
@@ -223,6 +230,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Organization' }
         '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }
 
@@ -3571,9 +3579,10 @@ components:
         role: { $ref: '#/components/schemas/Role' }
     Organization:
       type: object
-      required: [id, name, kind, status, message, created_at]
+      required: [id, name, kind, status, message, archived, created_at]
       properties:
         id: { type: integer, description: '1 is the main books' }
+        archived: { type: boolean, description: 'The main books only: hidden from everyone''s list of books, data kept' }
         name: { type: string }
         kind: { $ref: '#/components/schemas/OrgKind' }
         status: { type: string, enum: [pending, ready, error], description: 'pending while its database is being created' }

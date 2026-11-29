@@ -332,6 +332,12 @@ The app asks root to create a new organization's database (the updater runs
 `deploy/create-org-db.sh` through `ledger-update.path`, in seconds);
 upgrades, module installs and backups cover every organization.
 
+If nobody works in the main books, an admin can **Archive** them under
+Settings → Users → Organizations: they leave everyone's list of books and
+no login opens in them. Their accounts and entries are kept (and still
+backed up), their admins still run the server, and **Bring back** undoes it.
+Everyone with a role in the main books needs another organization first.
+
 ### Search
 
 The search box at the top of the sidebar (or `/`, or Ctrl/Cmd+K) finds pages

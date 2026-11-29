@@ -38,6 +38,8 @@ export interface Organization {
 	status: "pending" | "ready" | "error";
 	message: string;
 	setup: string;
+	/** The main books only: hidden from everyone's list of books, data kept. */
+	archived: boolean;
 	created_at: Date;
 }
 
@@ -117,7 +119,7 @@ export function routedPool(orgs: OrgPools): Pool {
 // Organizations and memberships (main database)
 // ---------------------------------------------------------------------------
 
-const ORG_COLUMNS = `id, name, kind, db_name, status, message, setup, created_at`;
+const ORG_COLUMNS = `id, name, kind, db_name, status, message, setup, archived, created_at`;
 
 type OrgRow = Omit<Organization, "id"> & { id: bigint };
 const toOrg = (r: OrgRow): Organization => ({ ...r, id: Number(r.id) });
@@ -132,13 +134,13 @@ export async function getOrganization(app: App, id: number): Promise<Organizatio
 	return toOrg(r);
 }
 
-/** The organizations a user can open: the main books (unless their role there is "none") and their memberships. */
+/** The organizations a user can open: the main books (unless they are archived or their role there is "none") and their memberships. */
 export async function orgsForUser(app: App, userId: number): Promise<OrgAccess[]> {
 	const rows = await queryRows<{ id: bigint; name: string; kind: OrgKind; status: Organization["status"]; role: string }>(
 		app.main,
 		`SELECT o.id, o.name, o.kind, o.status, u.role
 		   FROM organizations o, users u
-		  WHERE o.id = 1 AND u.id = $1 AND u.role <> 'none'
+		  WHERE o.id = 1 AND NOT o.archived AND u.id = $1 AND u.role <> 'none'
 		 UNION ALL
 		 SELECT o.id, o.name, o.kind, o.status, m.role
 		   FROM memberships m JOIN organizations o ON o.id = m.org_id
@@ -255,6 +257,34 @@ export async function renameOrganization(app: App, id: number, name: string): Pr
 	const r = await queryRow<OrgRow>(app.main, `UPDATE organizations SET name = $2 WHERE id = $1 RETURNING ${ORG_COLUMNS}`, [id, trimSpace(name)]);
 	if (!r) throw new NotFoundError();
 	return toOrg(r);
+}
+
+/**
+ * Archives the main books or brings them back. Archived, they are in nobody's
+ * list of books and no session opens in them (sessions there move to another
+ * organization on their next request); their data and the users' roles in
+ * them stay, so their admins still run the server. Everyone who works in them
+ * must have other books to open, or they could no longer log in.
+ */
+export async function archiveMainBooks(app: App, archived: boolean): Promise<Organization> {
+	return withTx(app.main, {}, async (tx) => {
+		if (archived) {
+			const stranded = await queryRows<{ username: string }>(
+				tx,
+				`SELECT u.username FROM users u
+				  WHERE u.is_active AND u.role <> 'none'
+				    AND NOT EXISTS (SELECT 1 FROM memberships m JOIN organizations o ON o.id = m.org_id WHERE m.user_id = u.id AND o.status = 'ready')
+				  ORDER BY u.username`,
+			);
+			if (stranded.length > 0) {
+				throw new ConflictError(
+					`${stranded.map((u) => u.username).join(", ")} ${stranded.length === 1 ? "has" : "have"} no other books to open; add them to an organization (or take their access to the main books away) first`,
+				);
+			}
+		}
+		const r = await queryRow<OrgRow>(tx, `UPDATE organizations SET archived = $2 WHERE id = $1 RETURNING ${ORG_COLUMNS}`, [MAIN_ORG, archived]);
+		return toOrg(r!);
+	});
 }
 
 /** Gives a user a role in an organization other than the main books. */

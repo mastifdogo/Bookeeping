@@ -87,6 +87,7 @@ interface SessionRow extends UserRow {
 	org_kind: "business" | "personal";
 	org_db: string;
 	org_status: string;
+	org_archived: boolean;
 	org_role: Role | null;
 	must_change_password: boolean;
 	root: boolean;
@@ -113,7 +114,7 @@ function toUser(r: SessionRow): User {
 /** The session's user with their role in the session's organization (null role: no access to it). */
 const SESSION_SELECT = `
 	SELECT u.id, u.username, u.role, u.is_active, u.created_at, u.last_login_at, u.must_change_password, s.last_seen_at,
-	       o.id AS org_id, o.name AS org_name, o.kind AS org_kind, o.db_name AS org_db, o.status AS org_status,
+	       o.id AS org_id, o.name AS org_name, o.kind AS org_kind, o.db_name AS org_db, o.status AS org_status, o.archived AS org_archived,
 	       m.role AS org_role, s.root, s.root_session
 	  FROM sessions s
 	  JOIN users u ON u.id = s.user_id
@@ -121,7 +122,7 @@ const SESSION_SELECT = `
 	  LEFT JOIN memberships m ON m.user_id = u.id AND m.org_id = s.org_id`;
 
 function hasAccess(r: SessionRow): boolean {
-	if (r.org_status !== "ready") return false;
+	if (r.org_status !== "ready" || r.org_archived) return false;
 	return Number(r.org_id) === MAIN_ORG ? r.role !== "none" : r.org_role !== null;
 }
 
@@ -226,7 +227,7 @@ export async function login(app: App, username: string, password: string): Promi
 	}
 	if (!(await passwordMatches(row.password_hash, password)) || !row.is_active) throw new BadCredentialsError();
 
-	// Start in the main books, or else the first organization the user belongs to.
+	// Start in the main books (unless they are archived), or else the first organization the user belongs to.
 	const orgs = (await orgsForUser(app, Number(row.id))).filter((o) => o.status === "ready");
 	if (orgs.length === 0) throw new BadCredentialsError("this account has no books to open yet; ask an admin");
 	const token = randomBytes(32).toString("base64url");

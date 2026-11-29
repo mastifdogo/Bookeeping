@@ -122,6 +122,7 @@ import {
 	getOrganization,
 	inOrg,
 	MAIN_ORG,
+	archiveMainBooks,
 	listOrganizations,
 	mirrorUser,
 	ORG_KINDS,
@@ -527,7 +528,7 @@ function publicAccess(o: { id: number; name: string; kind: OrgKind; status: Orga
 }
 
 function publicOrg(o: Organization) {
-	return { id: o.id, name: o.name, kind: o.kind, status: o.status, message: o.message, created_at: o.created_at };
+	return { id: o.id, name: o.name, kind: o.kind, status: o.status, message: o.message, archived: o.archived, created_at: o.created_at };
 }
 
 /**
@@ -782,15 +783,24 @@ async function handleUpdateOrg(c: Ctx): Promise<void> {
 	const b = await decodeBody(c, true, (v) => {
 		const o = (v && typeof v === "object" && !Array.isArray(v) ? plainJson(v) : null) as Record<string, unknown> | null;
 		if (!o) throw new DecodeError("expected an object");
-		for (const k of Object.keys(o)) if (k !== "name") throw new DecodeError(`json: unknown field ${JSON.stringify(k)}`);
-		if (typeof o.name !== "string") {
-			const err = new ValidationError();
-			err.add("name", "is required");
-			err.throwIfAny();
-		}
-		return o as { name: string };
+		for (const k of Object.keys(o)) if (k !== "name" && k !== "archived") throw new DecodeError(`json: unknown field ${JSON.stringify(k)}`);
+		const err = new ValidationError();
+		if (o.name !== undefined && typeof o.name !== "string") err.add("name", "must be text");
+		if (o.archived !== undefined && typeof o.archived !== "boolean") err.add("archived", "must be true or false");
+		if (o.name === undefined && o.archived === undefined) err.add("", "name or archived is required");
+		err.throwIfAny();
+		return o as { name?: string; archived?: boolean };
 	});
-	writeJSON(c.res, 200, publicOrg(await finishSetup(c.app, await renameOrganization(c.app, orgIdParam(c), b.name))));
+	const id = orgIdParam(c);
+	let org = await getOrganization(c.app, id);
+	if (b.archived !== undefined && id !== MAIN_ORG) {
+		const err = new ValidationError();
+		err.add("archived", "only the main books can be archived");
+		err.throwIfAny();
+	}
+	if (b.name !== undefined) org = await renameOrganization(c.app, id, b.name);
+	if (b.archived !== undefined && b.archived !== org.archived) org = await archiveMainBooks(c.app, b.archived);
+	writeJSON(c.res, 200, publicOrg(await finishSetup(c.app, org)));
 }
 
 async function handleGetSidebar(c: Ctx): Promise<void> {

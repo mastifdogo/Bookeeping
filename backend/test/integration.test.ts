@@ -2874,6 +2874,30 @@ test("organizations keep books apart", async (t) => {
 	r = await call("GET", "/auth/me");
 	assert.deepEqual(r.json().organizations.map((o: any) => [o.name, o.role]), [["Main books", "admin"], ["Sam's books", "bookkeeper"], ["Side gig", "admin"]]);
 
+	// The main books can be archived: nobody opens in them, their data and roles stay.
+	expectStatus(await call("PATCH", `/organizations/${samOrg.id}`, { archived: true }), 422);
+	expectStatus(await call("POST", "/users", { username: "mona", password: "mona-password", role: "viewer" }), 201);
+	r = await call("PATCH", "/organizations/1", { archived: true });
+	expectStatus(r, 409);
+	assert.match(r.json().error.message, /mona has no other books/);
+	expectStatus(await call("PATCH", "/users/mona", { role: "none" }), 200);
+	expectStatus(await sam("PATCH", "/organizations/1", { archived: true }), 403);
+	r = await call("PATCH", "/organizations/1", { archived: true });
+	expectStatus(r, 200);
+	assert.equal(r.json().archived, true);
+	r = await call("GET", "/auth/me");
+	assert.equal(r.json().organization.name, "Sam's books", "the session moved out of the main books");
+	assert.equal(r.json().server_admin, true);
+	assert.deepEqual(r.json().organizations.map((o: any) => o.name), ["Sam's books", "Side gig"]);
+	expectStatus(await call("POST", "/auth/organization", { organization_id: 1 }), 403);
+	r = await (await loginAs("tester", "correct horse battery"))("GET", "/auth/me");
+	assert.equal(r.json().organization.id, samOrg.id, "logging in no longer opens the main books");
+	assert.equal((await call("GET", "/organizations")).json().data.find((o: any) => o.id === 1).archived, true);
+	r = await call("PATCH", "/organizations/1", { archived: false });
+	expectStatus(r, 200);
+	assert.equal(r.json().archived, false);
+	expectStatus(await call("POST", "/auth/organization", { organization_id: 1 }), 200);
+
 	// Modules work in whichever books the request is in.
 	await loadModules(t, app, {
 		whoami: `export default function (ctx) {

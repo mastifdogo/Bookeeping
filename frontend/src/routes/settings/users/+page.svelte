@@ -33,6 +33,11 @@
 	let serverAdmin = $derived(page.data.user?.server_admin === true);
 	let myOrg = $derived(page.data.user?.organization);
 	let others = $derived(orgs.filter((o) => o.id !== 1));
+	// Archived main books: in nobody's list of books, though roles in them still say who runs the server.
+	let mainArchived = $derived(orgs.some((o) => o.id === 1 && o.archived));
+	$effect(() => {
+		if (mainArchived && mode === 'main') mode = others.length > 0 ? 'existing' : 'new';
+	});
 	let error: unknown = $state(null);
 	let notice = $state('');
 	let busy = $state(false);
@@ -155,7 +160,13 @@
 				await reload();
 			});
 	}
-
+	const archiveMain = (o: Organization, archived: boolean) =>
+		act(async () => {
+			if (archived && !confirm(`Archive ${o.name}?\n\nThey leave everyone's list of books and nobody opens in them any more. Their accounts and entries are kept, and you can bring them back here. Their admins still run the server.`)) return;
+			unwrap(await api().PATCH('/organizations/{orgId}', { params: { path: { orgId: o.id } }, body: { archived } }));
+			notice = archived ? `${o.name} are archived. Bring them back here any time.` : `${o.name} are back in the list of books.`;
+			await reload();
+		});
 
 	function resetPassword(u: UserListItem) {
 		const pw = prompt(`New password for ${u.username} (at least 4 characters). Their sessions will end.`);
@@ -172,7 +183,7 @@
 {#if serverAdmin}
 <div class="table-wrap">
 	<table>
-		<thead><tr><th>User</th><th>Main books</th><th>Other books</th><th>Last login</th><th>Status</th><th></th></tr></thead>
+		<thead><tr><th>User</th><th>{mainArchived ? 'Server' : 'Main books'}</th><th>{mainArchived ? 'Books' : 'Other books'}</th><th>Last login</th><th>Status</th><th></th></tr></thead>
 		<tbody>
 			{#each users as u (u.username)}
 				<tr class:inactive={!u.is_active}>
@@ -247,7 +258,7 @@
 		<div class="segmented" role="radiogroup" aria-label="Books">
 			{#each MODES as m (m.value)}
 				<label class:on={mode === m.value}>
-					<input type="radio" name="mode" value={m.value} bind:group={mode} disabled={m.value === 'existing' && others.length === 0} />
+					<input type="radio" name="mode" value={m.value} bind:group={mode} disabled={(m.value === 'existing' && others.length === 0) || (m.value === 'main' && mainArchived)} />
 					{m.label}
 				</label>
 			{/each}
@@ -284,15 +295,20 @@
 	<h2 style="margin-top:0">Organizations</h2>
 	<p class="muted small">
 		Each organization has books of its own (accounts, entries, files and module data), kept in a separate database. Users
-		switch between the books they belong to in the sidebar.
+		switch between the books they belong to in the sidebar. If nobody works in the main books, archive them: they leave
+		everyone's list and nothing opens in them, but their data is kept and their admins still run the server.
 	</p>
 	<ul class="orgs">
 		{#each orgs as o (o.id)}
 			<li>
 				<strong>{o.name}</strong>
 				<span class="muted small">{o.id === 1 ? 'main books' : o.kind} · {o.id === 1 ? users.filter((u) => u.role !== 'none').length : memberCount(o.id)} users</span>
+				{#if o.archived}<span class="badge warn">archived</span>{/if}
 				{#if o.status === 'pending'}<span class="badge warn">being created</span>{:else if o.status === 'error'}<span class="badge warn" title={o.message}>failed</span>{/if}
 				<button class="link small" disabled={busy} onclick={() => renameOrg(o)}>Rename</button>
+				{#if o.id === 1 && (o.archived || others.length > 0)}
+					<button class="link small" disabled={busy} onclick={() => archiveMain(o, !o.archived)}>{o.archived ? 'Bring back' : 'Archive'}</button>
+				{/if}
 			</li>
 		{/each}
 	</ul>
