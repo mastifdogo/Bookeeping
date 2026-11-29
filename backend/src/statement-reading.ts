@@ -243,7 +243,7 @@ export async function preReconcile(app: App, id: bigint): Promise<Reconciliation
 }
 
 /** Starts a reconciliation from a statement: the AI reads its closing date and balance, then the matches are ticked. */
-export async function reconcileFromStatement(app: App, input: { account_code: string; document_id: bigint }, account: { name: string; type: string; currency: string; entity_role?: "customer" | "vendor" | null }, userId: number | null): Promise<ReconciliationDetail> {
+export async function reconcileFromStatement(app: App, input: { account_code: string; document_id: bigint; out_of_order?: boolean }, account: { name: string; type: string; currency: string; entity_role?: "customer" | "vendor" | null }, userId: number | null): Promise<ReconciliationDetail> {
 	// Checked before the AI is asked: a statement that belongs to another account isn't read for this one.
 	const doc = await getDocument(app, input.document_id);
 	if (doc.account_code !== null && doc.account_code !== input.account_code) {
@@ -253,7 +253,7 @@ export async function reconcileFromStatement(app: App, input: { account_code: st
 	if (reading.end_date === null || reading.closing_balance_cents === null) {
 		throw new LlmError("the AI couldn't find the statement's closing date and balance; enter them yourself and press Start, then use \"Read statement\" for the lines", 422);
 	}
-	const d = await createReconciliation(app, { account_code: input.account_code, statement_date: reading.end_date, statement_balance_cents: BigInt(reading.closing_balance_cents), document_id: input.document_id }, userId);
+	const d = await createReconciliation(app, { account_code: input.account_code, statement_date: reading.end_date, statement_balance_cents: BigInt(reading.closing_balance_cents), document_id: input.document_id, out_of_order: input.out_of_order }, userId);
 	return apply(app, BigInt(d.reconciliation.id), reading);
 }
 

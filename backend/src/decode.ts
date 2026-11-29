@@ -267,30 +267,33 @@ function int64List(o: Record<string, unknown>, key: string, path: string): bigin
 	return v.map((x, i) => int64({ x }, "x", `${path}${key}[${i}]`)!).filter((x) => x !== undefined);
 }
 
-export function decodeReconciliationCreate(v: unknown): { account_code: string; statement_date: string; statement_balance_cents: bigint | undefined; document_id?: bigint | null } {
-	const o = object(v, "ReconciliationCreate", ["account_code", "statement_date", "statement_balance_cents", "document_id"]);
+export function decodeReconciliationCreate(v: unknown): { account_code: string; statement_date: string; statement_balance_cents: bigint | undefined; document_id?: bigint | null; out_of_order?: boolean } {
+	const o = object(v, "ReconciliationCreate", ["account_code", "statement_date", "statement_balance_cents", "document_id", "out_of_order"]);
 	const p = "ReconciliationCreate.";
 	return {
 		account_code: str(o, "account_code", p) ?? "",
 		statement_date: date(o, "statement_date") ?? "",
 		statement_balance_cents: int64(o, "statement_balance_cents", p),
 		document_id: o.document_id === null ? null : int64(o, "document_id", p),
+		out_of_order: bool(o, "out_of_order", p),
 	};
 }
 
 /** { account_code, document_id }: start a reconciliation from a statement the AI reads. */
-export function decodeReconciliationFromStatement(v: unknown): { account_code: string; document_id: bigint } {
-	const o = object(v, "ReconciliationFromStatement", ["account_code", "document_id"]);
+export function decodeReconciliationFromStatement(v: unknown): { account_code: string; document_id: bigint; out_of_order?: boolean } {
+	const o = object(v, "ReconciliationFromStatement", ["account_code", "document_id", "out_of_order"]);
 	const p = "ReconciliationFromStatement.";
 	const id = int64(o, "document_id", p);
 	const code = str(o, "account_code", p) ?? "";
 	if (id === undefined || code === "") throw new DecodeError("ReconciliationFromStatement needs account_code and document_id");
-	return { account_code: code, document_id: id };
+	return { account_code: code, document_id: id, out_of_order: bool(o, "out_of_order", p) };
 }
 
-export function decodeReconciliationUpdate(v: unknown): { statement_date?: string; statement_balance_cents?: bigint; document_id?: bigint | null } {
-	const o = object(v, "ReconciliationUpdate", ["statement_date", "statement_balance_cents", "document_id"]);
-	const out: { statement_date?: string; statement_balance_cents?: bigint; document_id?: bigint | null } = {};
+export function decodeReconciliationUpdate(v: unknown): { statement_date?: string; statement_balance_cents?: bigint; document_id?: bigint | null; out_of_order?: boolean } {
+	const o = object(v, "ReconciliationUpdate", ["statement_date", "statement_balance_cents", "document_id", "out_of_order"]);
+	const out: { statement_date?: string; statement_balance_cents?: bigint; document_id?: bigint | null; out_of_order?: boolean } = {};
+	const ooo = bool(o, "out_of_order", "ReconciliationUpdate.");
+	if (ooo !== undefined) out.out_of_order = ooo;
 	if (o.document_id === null) out.document_id = null;
 	else {
 		const doc = int64(o, "document_id", "ReconciliationUpdate.");

@@ -655,8 +655,9 @@ export interface paths {
         put?: never;
         /**
          * Start reconciling an account against a statement
-         * @description One reconciliation per account can be in progress. The statement date
-         *     can't be before the account's last finished reconciliation. The
+         * @description One reconciliation per account can be in progress. A statement date
+         *     before the account's last finished reconciliation is refused (409,
+         *     code out_of_order) unless out_of_order is true. The
          *     balance is in the account's natural sign (what the statement shows:
          *     money in the bank, or the amount owed on a card).
          */
@@ -794,7 +795,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Reopen the account's most recent finished reconciliation */
+        /** Reopen the account's most recent finished reconciliation (by statement date, or the one finished last) */
         post: operations["undoReconciliation"];
         delete?: never;
         options?: never;
@@ -2561,7 +2562,7 @@ export interface components {
                  * @description Stable machine-readable code
                  * @enum {string}
                  */
-                code: "bad_request" | "validation_failed" | "not_found" | "conflict" | "unauthorized" | "forbidden" | "payload_too_large" | "too_many_requests" | "root_not_intact" | "password_change_required" | "internal_error";
+                code: "bad_request" | "validation_failed" | "not_found" | "conflict" | "unauthorized" | "forbidden" | "payload_too_large" | "too_many_requests" | "root_not_intact" | "password_change_required" | "out_of_order" | "internal_error";
                 message: string;
                 details?: {
                     /**
@@ -5042,6 +5043,8 @@ export interface operations {
                     statement_balance_cents: components["schemas"]["SignedCents"];
                     /** @description The statement (a document) to show beside the lines */
                     document_id?: number | null;
+                    /** @description The date is right even though it is before the account's last finished reconciliation */
+                    out_of_order?: boolean;
                 };
             };
         };
@@ -5123,6 +5126,8 @@ export interface operations {
                     statement_balance_cents?: components["schemas"]["SignedCents"];
                     /** @description Attach a statement, or null to take it off; what the AI read from another one is dropped */
                     document_id?: number | null;
+                    /** @description A new statement_date is right even though it is before the account's last finished reconciliation */
+                    out_of_order?: boolean;
                 };
             };
         };
@@ -5185,6 +5190,8 @@ export interface operations {
                 "application/json": {
                     account_code: components["schemas"]["AccountCode"];
                     document_id: number;
+                    /** @description The date read is right even though it is before the account's last finished reconciliation */
+                    out_of_order?: boolean;
                 };
             };
         };

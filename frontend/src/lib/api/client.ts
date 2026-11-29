@@ -112,6 +112,22 @@ export function unwrap<T>(res: Result<T>): T {
 	return res.data;
 }
 
+/**
+ * Runs a reconciliation request; when the statement date is before the
+ * account's last reconciled statement, asks "are you sure this is the right
+ * date?" and, on yes, runs it again with out_of_order set.
+ */
+export async function withOutOfOrderCheck<T>(send: (outOfOrder: boolean) => Promise<T>): Promise<T | undefined> {
+	try {
+		return await send(false);
+	} catch (e) {
+		if (!(e instanceof ApiError) || e.body.code !== 'out_of_order') throw e;
+		const why = e.message.charAt(0).toUpperCase() + e.message.slice(1);
+		if (!confirm(`Are you sure this is the right date?\n\n${why}. Reconcile it anyway, out of order?`)) return undefined;
+		return send(true);
+	}
+}
+
 /** Returns the response data or raises a SvelteKit error page (for use in load functions). */
 export function unwrapLoad<T>(res: Result<T>): T {
 	if (res.error !== undefined || res.data === undefined) {

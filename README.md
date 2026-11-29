@@ -475,6 +475,12 @@ the same step, posts a bill for the statement balance from the card issuer
 accounts payable credited, dated after the statement. Pay it later with
 **Pay bill**; the payment is ticked on the next statement.
 
+**A statement out of order.** A statement dated before the account's last
+reconciled one (one skipped, or entered late) can still be reconciled: the
+Reconcile page asks whether that is the right date, and on yes goes ahead.
+Its opening balance counts only the statements dated up to it, and it can
+be undone while it is the one finished last.
+
 **Updating from an earlier version** converts the books by itself: every
 line in accounts receivable of an entry tagged with (or posted with) a
 customer, and every line in accounts payable of a vendor's entry, moves to

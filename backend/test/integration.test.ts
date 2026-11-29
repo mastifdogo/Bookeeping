@@ -1061,7 +1061,10 @@ test("reconciliation", async (t) => {
 	expectStatus(await call("DELETE", `/reconciliations/${id}`), 409);
 
 	// Next statement starts from the reconciled balance; cleared lines are gone.
-	expectStatus(await call("POST", "/reconciliations", { account_code: "1000", statement_date: "2026-09-15", statement_balance_cents: 0 }), 422);
+	// An earlier date is asked about first (out_of_order), not taken as it is.
+	r = await call("POST", "/reconciliations", { account_code: "1000", statement_date: "2026-09-15", statement_balance_cents: 0 });
+	expectStatus(r, 409);
+	assert.equal(r.json().error.code, "out_of_order");
 	r = await call("POST", "/reconciliations", { account_code: "1000", statement_date: "2026-10-31", statement_balance_cents: 96500 });
 	expectStatus(r, 201);
 	d = r.json();
@@ -1097,6 +1100,47 @@ test("reconciliation", async (t) => {
 	expectStatus(await call("GET", "/reconciliations/999"), 404);
 	expectStatus(await call("POST", "/reconciliations", { account_code: "nope", statement_date: "2026-09-30", statement_balance_cents: 0 }), 422);
 	expectStatus(await call("POST", "/reconciliations", { account_code: "1000" }), 422);
+});
+
+test("reconciliation: a statement before the last one is reconciled once the date is confirmed", async (t) => {
+	const ta = await setupTestApp(t);
+	if (!ta) return;
+	const { call } = ta;
+	await createAccount(ta, "1000", "Chequing", "asset", "CAD");
+	await createAccount(ta, "3000", "Equity", "equity", "CAD");
+	const post = async (date: string, ...lines: Line[]) => expectStatus(await call("POST", "/journal-entries", entry(date, "x", ...lines)), 201);
+	await post("2026-09-10", dr("1000", 50000), cr("3000", 50000));
+
+	let r = await call("POST", "/reconciliations", { account_code: "1000", statement_date: "2026-09-30", statement_balance_cents: 50000 });
+	const sept = r.json().reconciliation.id;
+	await call("POST", `/reconciliations/${sept}/cleared`, { clear: r.json().lines.map((l: any) => l.transaction_id) });
+	expectStatus(await call("POST", `/reconciliations/${sept}/finish`), 200);
+
+	// Entered late: an August line, reconciled after September.
+	await post("2026-08-15", dr("1000", 2000), cr("3000", 2000));
+	r = await call("POST", "/reconciliations", { account_code: "1000", statement_date: "2026-08-31", statement_balance_cents: 2000 });
+	expectStatus(r, 409);
+	assert.equal(r.json().error.code, "out_of_order");
+	r = await call("POST", "/reconciliations", { account_code: "1000", statement_date: "2026-08-31", statement_balance_cents: 2000, out_of_order: true });
+	expectStatus(r, 201);
+	let d = r.json();
+	// Its opening balance counts only statements up to its own date, not September's.
+	assert.equal(d.opening_balance_cents, 0);
+	assert.deepEqual(d.lines.map((l: any) => l.amount_cents), [2000]);
+	const aug = d.reconciliation.id;
+	// Keeping or confirming its date isn't asked about again; another earlier date is.
+	expectStatus(await call("PATCH", `/reconciliations/${aug}`, { statement_balance_cents: 2000 }), 200);
+	expectStatus(await call("PATCH", `/reconciliations/${aug}`, { statement_date: "2026-08-30" }), 409);
+	expectStatus(await call("PATCH", `/reconciliations/${aug}`, { statement_date: "2026-08-30", out_of_order: true }), 200);
+	r = await call("POST", `/reconciliations/${aug}/cleared`, { clear: [d.lines[0].transaction_id] });
+	assert.equal(r.json().difference_cents, 0);
+	expectStatus(await call("POST", `/reconciliations/${aug}/finish`), 200);
+	// September's opening now includes August.
+	assert.equal((await call("GET", `/reconciliations/${sept}`)).json().opening_balance_cents, 2000);
+	// The one finished last can be undone, though September is later.
+	r = await call("POST", `/reconciliations/${aug}/undo`);
+	expectStatus(r, 200);
+	assert.equal(r.json().reconciliation.status, "open");
 });
 
 test("reconciliation: a credit card can be finished with a bill for its balance, paid later with Pay bill", async (t) => {
