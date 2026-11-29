@@ -402,7 +402,7 @@
 					ondrop={(e) => drop(e, p.id)}
 					aria-label={title}
 				>
-					{#if !embedded}
+					{#if !embedded && (showPanes || at.split(/[?#]/)[0] !== '/')}
 						<!-- svelte-ignore a11y_no_static_element_interactions (keyboard users close/open panes with the buttons) -->
 						<header class:alone={!showPanes} draggable={showPanes ? 'true' : undefined} ondragstart={(e) => showPanes && dragStart(e, p.id)} ondragend={() => (dragId = null)} title={showPanes ? 'Drag to move' : undefined}>
 							{#if showPanes}{@render icon(ICONS.grip)}{/if}
