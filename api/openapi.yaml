@@ -1210,6 +1210,13 @@ paths:
         When the AI's statement lines that aren't in the books add up to the
         difference, each gets its own entry; otherwise one entry for the whole
         difference.
+
+        With bill (a credit card or other liability account, not a vendor's
+        own), a bill for the card's balance is posted in the same transaction,
+        to be paid later with Pay bill: the account is debited and the
+        vendor's (the card issuer's) own account under accounts payable is
+        credited. Its date must be after the statement date; the response
+        carries its entry's id as bill_entry_id.
       parameters:
         - { $ref: '#/components/parameters/ReconciliationId' }
       requestBody:
@@ -1221,12 +1228,30 @@ paths:
               additionalProperties: false
               properties:
                 post_difference: { type: boolean, default: false }
+                bill:
+                  type: object
+                  additionalProperties: false
+                  required: [entity_id, entry_date, amount_cents]
+                  description: Also post a bill for the balance, owed to this vendor (the card issuer)
+                  properties:
+                    entity_id: { type: integer, description: The vendor }
+                    entry_date: { type: string, format: date, description: After the statement date }
+                    amount_cents:
+                      allOf: [{ $ref: '#/components/schemas/Cents' }]
+                      description: What is owed, more than zero
+                    description: { type: string, maxLength: 500 }
+                    reference: { type: string, maxLength: 100 }
       responses:
         '200':
           description: Finished
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/ReconciliationDetail' }
+              schema:
+                allOf:
+                  - { $ref: '#/components/schemas/ReconciliationDetail' }
+                  - type: object
+                    properties:
+                      bill_entry_id: { type: integer, description: The bill's journal entry, when one was asked for }
         '409': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }
 

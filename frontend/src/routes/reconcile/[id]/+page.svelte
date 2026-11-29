@@ -3,8 +3,8 @@
 	import Amount from '#lib/components/Amount.svelte';
 	import ErrorNotice from '#lib/components/ErrorNotice.svelte';
 	import StatementPicker from '#lib/components/StatementPicker.svelte';
-	import { api, unwrap, type ReconciliationDetail } from '#lib/api/client.ts';
-	import { centsToInput, formatCents, parseSignedAmount } from '#lib/money.ts';
+	import { api, today, unwrap, type ReconciliationDetail } from '#lib/api/client.ts';
+	import { centsToInput, formatCents, parseAmount, parseSignedAmount } from '#lib/money.ts';
 	import { tagLabel, tagKey } from '#lib/tags.ts';
 	import type { PageProps } from './$types';
 
@@ -75,7 +75,9 @@
 
 	// Finishing closes this window: back to the Reconcile page, which says what was finished.
 	// With a difference left, it is posted to the Unreconciled clearing account first.
-	const finish = () => {
+	// With a bill, a bill for the card's balance is posted too, to pay later with Pay bill.
+	type Bill = { entity_id: number; entry_date: string; amount_cents: number; description?: string; reference?: string };
+	const finish = (bill?: Bill, vendorName?: string) => {
 		const off = d.difference_cents !== 0;
 		const unticked = d.lines.filter((l) => !l.cleared).length;
 		const parts: string[] = [];
@@ -91,12 +93,65 @@
 			parts.push(
 				`${unticked} transaction${unticked === 1 ? '' : 's'} not ticked move${unticked === 1 ? 's' : ''} from ${rec.account_code} to the Unreconciled clearing account, each with a to-do, until you move ${unticked === 1 ? 'it' : 'them'} to the right account.`
 			);
+		if (bill)
+			parts.push(
+				`A bill of ${formatCents(bill.amount_cents)} ${rec.currency} from ${vendorName} dated ${bill.entry_date} is posted: ${rec.account_code} is debited and ${vendorName}'s account under accounts payable credited, until you pay it with Pay bill.`
+			);
 		if (parts.length > 0 && !confirm(`Finish this reconciliation?\n\n${parts.join('\n\n')}`)) return;
 		return run(async () => {
-			const done = unwrap(await api().POST('/reconciliations/{reconciliationId}/finish', { ...path(), body: { post_difference: off } }));
-			await goto(`/reconcile?finished=${done.reconciliation.id}`);
+			const done = unwrap(await api().POST('/reconciliations/{reconciliationId}/finish', { ...path(), body: bill ? { post_difference: off, bill } : { post_difference: off } }));
+			await goto(`/reconcile?finished=${done.reconciliation.id}${done.bill_entry_id ? `&bill=${done.bill_entry_id}` : ''}`);
 		});
 	};
+
+	// --- Finish and create bill (a credit card or other liability account) ---
+	let canBill = $derived(rec.account_type === 'liability' && !rec.entity_role);
+	let billing = $state(false);
+	const NEW_VENDOR = 'new';
+	let billVendor = $state('');
+	let billVendorName = $state('');
+	let billDate = $state('');
+	let billAmount = $state('');
+	let billDescription = $state('');
+	let billReference = $state('');
+	function startBill() {
+		// The payment is on the next statement: the bill is dated after this one.
+		const next = new Date(`${rec.statement_date}T00:00:00Z`);
+		next.setUTCDate(next.getUTCDate() + 1);
+		const after = next.toISOString().slice(0, 10);
+		billDate = today() > rec.statement_date ? today() : after;
+		billAmount = rec.statement_balance_cents > 0 ? centsToInput(rec.statement_balance_cents) : '';
+		if (!billVendor && data.vendors.length === 1) billVendor = String(data.vendors[0].id);
+		billing = true;
+	}
+	function submitBill(e: SubmitEvent) {
+		e.preventDefault();
+		const cents = parseAmount(billAmount);
+		if (cents === null || cents <= 0) {
+			error = new Error('The bill amount must be more than zero, such as 1234.56.');
+			return;
+		}
+		if (billDate <= rec.statement_date) {
+			error = new Error(`The bill must be dated after the statement (${rec.statement_date}): it is paid on the next one.`);
+			return;
+		}
+		const go = async () => {
+			let id = Number(billVendor);
+			let name = data.vendors.find((v) => v.id === id)?.name ?? '';
+			if (billVendor === NEW_VENDOR) {
+				name = billVendorName.trim();
+				if (!confirm(`Add ${name} as a vendor?`)) return;
+				const v = unwrap(await api().POST('/entities', { body: { name, is_vendor: true } }));
+				id = v.id;
+				name = v.name;
+				data.vendors.push(v);
+				billVendor = String(id);
+				billVendorName = '';
+			}
+			await finish({ entity_id: id, entry_date: billDate, amount_cents: cents, description: billDescription.trim() || undefined, reference: billReference.trim() || undefined }, name);
+		};
+		go().catch((err) => (error = err));
+	}
 	const undo = () => run(async () => unwrap(await api().POST('/reconciliations/{reconciliationId}/undo', path())));
 	// --- The statement beside the lines -------------------------------------
 	let pickId = $state<number | null>(null);
@@ -262,9 +317,12 @@
 	<span class="spacer"></span>
 	{#if open}
 		<button onclick={discard} disabled={busy}>Discard</button>
+		{#if canBill}
+			<button onclick={startBill} disabled={busy || billing} title="Finish, and post a bill for the card's balance to pay later with Pay bill">Finish and create bill</button>
+		{/if}
 		<button
 			class="primary"
-			onclick={finish}
+			onclick={() => finish()}
 			disabled={busy}
 			title={d.difference_cents === 0 ? 'Finish the reconciliation' : 'Post the difference to the Unreconciled clearing account and finish'}
 			>{d.difference_cents === 0 ? 'Finish' : 'Finish, difference to Unreconciled'}</button
@@ -275,6 +333,41 @@
 </div>
 
 <ErrorNotice {error} />
+
+{#if billing && open}
+	<form class="card bill" onsubmit={submitBill}>
+		<h2 style="margin:0 0 0.5rem">Finish and create bill</h2>
+		<p class="muted small" style="margin-top:0">
+			Finishes the reconciliation and posts a bill for what is owed on this statement: {rec.account_code} is debited and the card issuer's own account under
+			accounts payable credited. Pay it later with <strong>Pay bill</strong>; the payment is then ticked on the next statement.
+		</p>
+		<div class="row">
+			<label style="flex:1; min-width:12rem">
+				Vendor (the card issuer)
+				<select bind:value={billVendor} required>
+					<option value="" disabled>Choose…</option>
+					{#each data.vendors as v (v.id)}<option value={String(v.id)}>{v.name}</option>{/each}
+					<option value={NEW_VENDOR}>+ New vendor…</option>
+				</select>
+			</label>
+			{#if billVendor === NEW_VENDOR}
+				<label style="flex:1; min-width:12rem">New vendor's name <input bind:value={billVendorName} required maxlength="200" /></label>
+			{/if}
+			<label>Bill date <input type="date" bind:value={billDate} required /></label>
+			<label>Amount <input class="amount" inputmode="decimal" bind:value={billAmount} required size="10" placeholder="0.00" /></label>
+		</div>
+		<div class="row">
+			<label style="flex:2; min-width:14rem">Description (optional) <input bind:value={billDescription} maxlength="500" placeholder="{rec.account_name} statement of {new Date(`${rec.statement_date}T00:00:00Z`).toLocaleDateString('en-CA', { month: 'long', day: 'numeric', year: 'numeric', timeZone: 'UTC' })}" /></label>
+			<label style="flex:1">Reference <input bind:value={billReference} maxlength="100" placeholder="Statement #" /></label>
+		</div>
+		<p style="margin-bottom:0">
+			<button class="primary" disabled={busy || !billVendor || (billVendor === NEW_VENDOR && !billVendorName.trim())}
+				>{d.difference_cents === 0 ? 'Finish and create bill' : 'Finish, difference to Unreconciled, and create bill'}</button
+			>
+			<button type="button" onclick={() => (billing = false)}>Cancel</button>
+		</p>
+	</form>
+{/if}
 
 {#if d.gap_warning && open}
 	<div class="notice warn" role="alert">
@@ -619,6 +712,16 @@
 	}
 	.spacer {
 		flex: 1;
+	}
+	.bill .row {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.75rem;
+		align-items: flex-end;
+		margin-bottom: 0.7rem;
+	}
+	.bill select {
+		width: 100%;
 	}
 	.attach {
 		display: flex;

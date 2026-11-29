@@ -1099,6 +1099,53 @@ test("reconciliation", async (t) => {
 	expectStatus(await call("POST", "/reconciliations", { account_code: "1000" }), 422);
 });
 
+test("reconciliation: a credit card can be finished with a bill for its balance, paid later with Pay bill", async (t) => {
+	const ta = await setupTestApp(t);
+	if (!ta) return;
+	const { call } = ta;
+	await createAccount(ta, "1000", "Chequing", "asset", "CAD");
+	await createAccount(ta, "2100", "Visa", "liability", "CAD");
+	await createAccount(ta, "3000", "Equity", "equity", "CAD");
+	await createAccount(ta, "6100", "Supplies", "expense", "CAD");
+	expectStatus(await call("POST", "/journal-entries", entry("2026-09-01", "Opening", dr("1000", 100000), cr("3000", 100000))), 201);
+	expectStatus(await call("POST", "/journal-entries", entry("2026-09-12", "Paper", dr("6100", 2500), cr("2100", 2500))), 201);
+	const bank = (await call("POST", "/entities", { name: "Big Bank", is_vendor: true })).json();
+	const customer = (await call("POST", "/entities", { name: "Acme", is_customer: true })).json();
+
+	let r = await call("POST", "/reconciliations", { account_code: "2100", statement_date: "2026-09-30", statement_balance_cents: 2500 });
+	const id = r.json().reconciliation.id;
+	expectStatus(await call("POST", `/reconciliations/${id}/cleared`, { clear: r.json().lines.map((l: any) => l.transaction_id) }), 200);
+	const bill = { entity_id: bank.id, entry_date: "2026-10-05", amount_cents: 2500 };
+	// Refused, and nothing finished: a date on or before the statement, no amount, someone who isn't a vendor, an unknown field.
+	expectStatus(await call("POST", `/reconciliations/${id}/finish`, { bill: { ...bill, entry_date: "2026-09-30" } }), 422);
+	expectStatus(await call("POST", `/reconciliations/${id}/finish`, { bill: { ...bill, amount_cents: 0 } }), 422);
+	expectStatus(await call("POST", `/reconciliations/${id}/finish`, { bill: { ...bill, entity_id: customer.id } }), 422);
+	expectStatus(await call("POST", `/reconciliations/${id}/finish`, { bill: { ...bill, due: "2026-10-20" } }), 400);
+	assert.equal((await call("GET", `/reconciliations/${id}`)).json().reconciliation.status, "open");
+
+	r = await call("POST", `/reconciliations/${id}/finish`, { bill });
+	expectStatus(r, 200);
+	assert.equal(r.json().reconciliation.status, "finished");
+	const e = (await call("GET", `/journal-entries/${r.json().bill_entry_id}`)).json();
+	assert.deepEqual([e.entry_date, e.entity.id, e.description], ["2026-10-05", bank.id, "Visa statement of September 30, 2026 - Big Bank"]);
+	// The card is cleared and the balance waits in the vendor's own account under accounts payable.
+	assert.equal((await call("GET", "/accounts/2100")).json().balance_cents, 0);
+	const own = e.lines.find((l: any) => l.account_code !== "2100");
+	assert.equal(own.credit_cents, 2500);
+	assert.equal((await call("GET", `/accounts/${own.account_code}`)).json().balance_cents, -2500);
+	// Pay bill pays it from the bank.
+	expectStatus(await call("POST", `/entities/${bank.id}/payments`, { role: "vendor", account_code: "1000", entry_date: "2026-10-06", amount_cents: 2500 }), 201);
+	assert.equal((await call("GET", `/accounts/${own.account_code}`)).json().balance_cents, 0);
+
+	// Only for a liability account: not a bank account.
+	r = await call("POST", "/reconciliations", { account_code: "1000", statement_date: "2026-09-30", statement_balance_cents: 100000 });
+	const id2 = r.json().reconciliation.id;
+	expectStatus(await call("POST", `/reconciliations/${id2}/cleared`, { clear: r.json().lines.map((l: any) => l.transaction_id) }), 200);
+	r = await call("POST", `/reconciliations/${id2}/finish`, { bill });
+	expectStatus(r, 422);
+	assert.match(JSON.stringify(r.json()), /credit card or other liability/);
+});
+
 test("reconciliation: debits and credits, and finishing with a difference posts it to Unreconciled", async (t) => {
 	const ta = await setupTestApp(t);
 	if (!ta) return;

@@ -770,6 +770,13 @@ export interface paths {
          *     When the AI's statement lines that aren't in the books add up to the
          *     difference, each gets its own entry; otherwise one entry for the whole
          *     difference.
+         *
+         *     With bill (a credit card or other liability account, not a vendor's
+         *     own), a bill for the card's balance is posted in the same transaction,
+         *     to be paid later with Pay bill: the account is debited and the
+         *     vendor's (the card issuer's) own account under accounts payable is
+         *     credited. Its date must be after the statement date; the response
+         *     carries its entry's id as bill_entry_id.
          */
         post: operations["finishReconciliation"];
         delete?: never;
@@ -5234,6 +5241,20 @@ export interface operations {
                 "application/json": {
                     /** @default false */
                     post_difference?: boolean;
+                    /** @description Also post a bill for the balance, owed to this vendor (the card issuer) */
+                    bill?: {
+                        /** @description The vendor */
+                        entity_id: number;
+                        /**
+                         * Format: date
+                         * @description After the statement date
+                         */
+                        entry_date: string;
+                        /** @description What is owed, more than zero */
+                        amount_cents: components["schemas"]["Cents"];
+                        description?: string;
+                        reference?: string;
+                    };
                 };
             };
         };
@@ -5244,7 +5265,10 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ReconciliationDetail"];
+                    "application/json": components["schemas"]["ReconciliationDetail"] & {
+                        /** @description The bill's journal entry */
+                        bill_entry_id?: number;
+                    };
                 };
             };
             409: components["responses"]["Error"];
