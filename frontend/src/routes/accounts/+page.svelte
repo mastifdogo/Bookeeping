@@ -83,44 +83,70 @@
 	});
 	// By code (the default) the chart is a tree: each account, then its sub-accounts, indented.
 	let tree = $derived(sort.key === 'code' && !sort.desc);
-	// Sub-accounts are folded into their parent until it is expanded. Remembered in this browser.
-	const OPEN_STORAGE = 'ledger.accounts.open';
-	function readOpen(): string[] {
+	function setSort(key: SortKey, desc: boolean) {
+		sort = { key, desc };
 		try {
-			const v = JSON.parse(localStorage.getItem(OPEN_STORAGE) ?? '[]');
-			return Array.isArray(v) ? v.filter((x) => typeof x === 'string') : [];
-		} catch {
-			return [];
-		}
-	}
-	let open = $state<string[]>(readOpen());
-	function setOpen(next: string[]) {
-		open = next;
-		try {
-			localStorage.setItem(OPEN_STORAGE, JSON.stringify(next));
+			localStorage.setItem(SORT_STORAGE, JSON.stringify(sort));
 		} catch {
 			// storage blocked: keep it for this page only
 		}
 	}
-	const toggle = (code: string) => setOpen(open.includes(code) ? open.filter((c) => c !== code) : [...open, code]);
-	let folded = $derived([...new Set(data.accounts.map((a) => a.parent_code).filter((c): c is string => !!c && data.accounts.some((a) => a.code === c)))]);
-	let allOpen = $derived(folded.length > 0 && folded.every((c) => open.includes(c)));
+
+	// Sub-accounts are hidden until shown; the parent's line gives the total with them. Remembered in this browser.
+	const SUBS_STORAGE = 'ledger.accounts.subs';
+	const TYPE_STORAGE = 'ledger.accounts.type';
+	function readStored(key: string): string {
+		try {
+			return localStorage.getItem(key) ?? '';
+		} catch {
+			return '';
+		}
+	}
+	function store(key: string, value: string) {
+		try {
+			if (value) localStorage.setItem(key, value);
+			else localStorage.removeItem(key);
+		} catch {
+			// storage blocked: keep it for this page only
+		}
+	}
+	let showSubs = $state(readStored(SUBS_STORAGE) === '1');
+	let typeFilter = $state<AccountType | ''>(((t) => (ACCOUNT_TYPES as readonly string[]).includes(t) ? (t as AccountType) : '')(readStored(TYPE_STORAGE)));
+	let query = $state('');
+	$effect(() => store(SUBS_STORAGE, showSubs ? '1' : ''));
+	$effect(() => store(TYPE_STORAGE, typeFilter));
+
+	const listed = $derived(new Set(data.accounts.map((a) => a.code)));
+	// A sub-account whose parent isn't listed (inactive and hidden) counts as top level.
+	const isSub = (a: Account) => !!a.parent_code && listed.has(a.parent_code);
+	let matching = $derived.by(() => {
+		const q = query.trim().toLowerCase();
+		return sorted.filter(
+			(a) =>
+				(!typeFilter || a.type === typeFilter) &&
+				(!q || a.code.toLowerCase().includes(q) || a.name.toLowerCase().includes(q) || (a.description ?? '').toLowerCase().includes(q) || (a.entity?.name ?? '').toLowerCase().includes(q))
+		);
+	});
+	let shown = $derived(showSubs ? matching : matching.filter((a) => !isSub(a)));
+	let hiddenSubs = $derived(matching.length - shown.length);
+	let filtering = $derived(!!query.trim() || !!typeFilter);
 	let rows = $derived.by((): { a: Account; depth: number; kids: number }[] => {
-		if (!tree) return sorted.map((a) => ({ a, depth: 0, kids: 0 }));
-		const codes = new Set(sorted.map((a) => a.code));
+		// Every account below this one, however deep (counted over all accounts, not just the shown ones).
+		const children = new Map<string, Account[]>();
+		for (const a of data.accounts) if (isSub(a)) children.set(a.parent_code!, [...(children.get(a.parent_code!) ?? []), a]);
+		const below = (code: string, depth = 0): number => (depth > 10 ? 0 : (children.get(code) ?? []).reduce((n, c) => n + 1 + below(c.code, depth + 1), 0));
+		if (!tree || !showSubs) return shown.map((a) => ({ a, depth: 0, kids: below(a.code) }));
+		const codes = new Set(shown.map((a) => a.code));
 		const under = new Map<string, Account[]>();
-		for (const a of sorted) {
-			// A sub-account whose parent isn't listed (inactive and hidden) shows at the top level.
+		for (const a of shown) {
 			const key = a.parent_code && codes.has(a.parent_code) ? a.parent_code : '';
 			under.set(key, [...(under.get(key) ?? []), a]);
 		}
 		const out: { a: Account; depth: number; kids: number }[] = [];
-		// Every account below this one, however deep.
-		const below = (code: string, depth = 0): number => (depth > 10 ? 0 : (under.get(code) ?? []).reduce((n, c) => n + 1 + below(c.code, depth + 1), 0));
 		const walk = (key: string, depth: number) => {
 			for (const a of under.get(key) ?? []) {
 				out.push({ a, depth, kids: below(a.code) });
-				if (depth < 10 && open.includes(a.code)) walk(a.code, depth + 1);
+				if (depth < 10) walk(a.code, depth + 1);
 			}
 		};
 		walk('', 0);
@@ -150,10 +176,20 @@
 </script>
 
 <div class="toolbar">
+	<input type="search" bind:value={query} placeholder="Filter accounts" aria-label="Filter accounts" title="Show only the accounts whose code, name or description contains this" class="filter" />
+	<select bind:value={typeFilter} aria-label="Account type" title="Show only accounts of this type">
+		<option value="">All types</option>
+		{#each ACCOUNT_TYPES as t (t)}<option value={t}>{t}</option>{/each}
+	</select>
+	<label class="inline">
+		Sort by
+		<select value={sort.key} onchange={(e) => setSort((e.currentTarget as HTMLSelectElement).value as SortKey, sort.desc)}>
+			{#each columns as c (c.key)}<option value={c.key}>{c.label}</option>{/each}
+		</select>
+	</label>
+	<button onclick={() => setSort(sort.key, !sort.desc)} aria-label={sort.desc ? 'Descending: sort ascending instead' : 'Ascending: sort descending instead'} title={sort.desc ? 'Descending: click to sort ascending' : 'Ascending: click to sort descending'}>{sort.desc ? '▼' : '▲'}</button>
 	<span class="spacer"></span>
-	{#if tree && folded.length > 0}
-		<button onclick={() => setOpen(allOpen ? [] : folded)}>{allOpen ? 'Collapse all' : 'Expand all'}</button>
-	{/if}
+	<label class="inline" title="List sub-accounts under their parent account"><input type="checkbox" bind:checked={showSubs} /> Show sub-accounts</label>
 	<label class="inline"><input type="checkbox" checked={data.includeInactive} onchange={toggleInactive} /> Show inactive</label>
 	<button class="primary" onclick={() => (showForm = !showForm)}>{showForm ? 'Close' : '+ New account'}</button>
 </div>
@@ -221,6 +257,11 @@
 <div class="table-wrap">
 	{#if data.accounts.length === 0}
 		<div class="empty">No accounts yet.</div>
+	{:else if rows.length === 0}
+		<div class="empty">
+			No accounts match{hiddenSubs ? ` among the top-level accounts; ${hiddenSubs} sub-account${hiddenSubs === 1 ? '' : 's'} do${hiddenSubs === 1 ? 'es' : ''}` : ''}.
+			{#if hiddenSubs}<button class="link" onclick={() => (showSubs = true)}>Show sub-accounts</button>{:else}<button class="link" onclick={() => ((query = ''), (typeFilter = ''))}>Clear the filter</button>{/if}
+		</div>
 	{:else}
 		<table>
 			<thead>
@@ -239,15 +280,11 @@
 					<tr class="clickable" onclick={(e) => openRow(e, a.code)}>
 						<td class="mono"><a href="/accounts/{encodeURIComponent(a.code)}">{a.code}</a></td>
 						<td style:padding-left={depth ? `${0.6 + depth * 1.25}rem` : undefined}>
-							{#if kids}
-								<button class="fold" aria-expanded={open.includes(a.code)} aria-label="{open.includes(a.code) ? 'Hide' : 'Show'} the sub-accounts of {a.name}" title="{open.includes(a.code) ? 'Hide' : 'Show'} the {kids} sub-account{kids === 1 ? '' : 's'} of {a.name}" onclick={() => toggle(a.code)}>
-									<span aria-hidden="true">{open.includes(a.code) ? '▾' : '▸'}</span>
-								</button>
-							{:else if depth}<span class="muted" aria-hidden="true">↳ </span>{/if}{a.name}
-							{#if kids && !open.includes(a.code)}<button class="link small" onclick={() => toggle(a.code)}>{kids} sub-account{kids === 1 ? '' : 's'}</button>{/if}
+							{#if depth}<span class="muted" aria-hidden="true">↳ </span>{/if}{a.name}
+							{#if kids && !showSubs}<button class="link small" onclick={() => (showSubs = true)} title="Show sub-accounts">{kids} sub-account{kids === 1 ? '' : 's'}</button>{/if}
 							{#if a.entity}<a class="badge" href="/journal?entity_id={a.entity.id}" title="{a.entity.name}'s own account: what {a.entity.role === 'customer' ? 'they owe' : 'they are owed'}">{a.entity.role}</a>{/if}
 							{#if a.kind}<span class="badge" class:warn={a.kind === 'clearing' && a.balance_cents !== 0}>{kindLabel(a.kind)}{a.kind === 'clearing' && a.balance_cents !== 0 ? ': not cleared' : ''}</span>{/if}
-							{#if !tree && a.parent_code}<span class="muted small">(under {a.parent_code})</span>{/if}
+							{#if !(tree && showSubs) && a.parent_code}<span class="muted small">(under {a.parent_code})</span>{/if}
 							{#if a.description}<div class="muted small">{a.description}</div>{/if}
 						</td>
 						<td>{a.type}</td>
@@ -265,9 +302,15 @@
 		</table>
 	{/if}
 </div>
+{#if filtering && rows.length > 0}
+	<p class="muted small">
+		{rows.length} of {data.accounts.length} accounts shown{hiddenSubs ? `; ${hiddenSubs} matching sub-account${hiddenSubs === 1 ? ' is' : 's are'} hidden` : ''}.
+		<button class="link small" onclick={() => ((query = ''), (typeFilter = ''))}>Clear the filter</button>
+	</p>
+{/if}
 <p class="muted small">
-	Balances use each account's normal side: debit for assets and expenses, credit for liabilities, equity and revenue. Sorted by code,
-	sub-accounts are folded into their parent: ▸ shows them, and the parent's line gives the total with them. A parent's own balance is
+	Balances use each account's normal side: debit for assets and expenses, credit for liabilities, equity and revenue. Sub-accounts are
+	hidden unless shown; the parent's line gives the total with them, and sorted by code they are listed indented under it. A parent's own balance is
 	what is posted to it directly.
 </p>
 
@@ -276,16 +319,10 @@
 		background: var(--warn-bg);
 		color: var(--text);
 	}
-	button.fold {
-		all: unset;
-		cursor: pointer;
-		display: inline-block;
-		width: 1.1rem;
-		color: var(--muted);
-	}
-	button.fold:focus-visible {
-		outline: 2px solid var(--accent);
-		border-radius: 3px;
+	input.filter {
+		flex: 1 1 14rem;
+		min-width: 0;
+		max-width: 22rem;
 	}
 	button.sort {
 		all: unset;
