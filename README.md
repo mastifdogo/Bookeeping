@@ -466,6 +466,13 @@ Auto sort starts it from a statement it received. When it is finished,
 bills and payments not ticked stay in the vendor's account (on a bank
 account they would move to Unreconciled).
 
+**A credit card's bill.** Reconciling a credit card (or another liability
+account), **Finish and create bill** finishes the reconciliation and, in
+the same step, posts a bill for the statement balance from the card issuer
+(a vendor): the card is debited and the vendor's own account under
+accounts payable credited, dated after the statement. Pay it later with
+**Pay bill**; the payment is ticked on the next statement.
+
 **Updating from an earlier version** converts the books by itself: every
 line in accounts receivable of an entry tagged with (or posted with) a
 customer, and every line in accounts payable of a vendor's entry, moves to

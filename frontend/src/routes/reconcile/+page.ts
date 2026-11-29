@@ -31,5 +31,6 @@ export const load: PageLoad = async ({ fetch, url }) => {
     statements: statements.data,
     preselect: q.get("account") ?? "",
     finished: Number(q.get("finished")) || null,
+    bill: Number(q.get("bill")) || null,
   };
 };

@@ -308,3 +308,23 @@ export function decodeClearedChange(v: unknown): { clear: bigint[]; unclear: big
 	const p = "ClearedChange.";
 	return { clear: int64List(o, "clear", p), unclear: int64List(o, "unclear", p) };
 }
+
+/** { post_difference?, bill?: { entity_id, entry_date, amount_cents, description?, reference? } } */
+export function decodeReconciliationFinish(v: unknown): { postDifference: boolean; bill?: import("./reconcile.ts").ReconciliationBill } {
+	const o = object(v === undefined ? null : v, "ReconciliationFinish", ["post_difference", "bill"]);
+	const p = "ReconciliationFinish.";
+	const out: { postDifference: boolean; bill?: import("./reconcile.ts").ReconciliationBill } = { postDifference: bool(o, "post_difference", p) === true };
+	if (o.bill !== undefined && o.bill !== null) {
+		const b = object(o.bill, `${p}bill`, ["entity_id", "entry_date", "amount_cents", "description", "reference"]);
+		const q = `${p}bill.`;
+		const id = int64(b, "entity_id", q);
+		out.bill = {
+			entity_id: id === undefined || id > BigInt(Number.MAX_SAFE_INTEGER) || id < 0n ? 0 : Number(id),
+			entry_date: date(b, "entry_date") ?? "",
+			amount_cents: int64(b, "amount_cents", q) ?? 0n,
+			description: str(b, "description", q),
+			reference: str(b, "reference", q),
+		};
+	}
+	return out;
+}
