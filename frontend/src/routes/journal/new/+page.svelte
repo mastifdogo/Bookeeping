@@ -227,38 +227,6 @@
 {/if}
 
 <style>
-	.segmented {
-		display: inline-flex;
-		flex-wrap: wrap;
-		border: 1px solid var(--border);
-		border-radius: 8px;
-		overflow: hidden;
-	}
-	.segmented label {
-		display: flex;
-		flex-direction: row;
-		align-items: center;
-		padding: 0.35rem 0.8rem;
-		cursor: pointer;
-		color: var(--text);
-		border-right: 1px solid var(--border);
-	}
-	.segmented label:last-child {
-		border-right: none;
-	}
-	.segmented label.on {
-		background: var(--accent);
-		color: var(--accent-text);
-	}
-	.segmented input {
-		position: absolute;
-		opacity: 0;
-		pointer-events: none;
-	}
-	.segmented label:has(input:focus-visible) {
-		outline: 2px solid var(--accent);
-		outline-offset: -2px;
-	}
 	/* Phones: stack each line as a small card instead of a wide table row. */
 	@media (max-width: 720px) {
 		.lines thead {

@@ -209,6 +209,35 @@ as ISO strings in responses. Parameters: pass `bigint`, numbers or strings.
     invoice `unpaid` yourself when it is posted; don't work out or set
     `partially_paid` / `paid` from payments yourself. `paid` set by hand
     with no payment linked (a person marking it paid) stays as set.
+  - **Bills** (Ledger ≥ 0.38.0): Ledger keeps vendors' bills itself, on
+    its Bills page. A bills module enters bills with `ctx.bills` instead of
+    posting entries and tagging them: `const b = await ctx.bills.create({
+    entity_id, bill_date, lines: [{ account_code, amount_cents, memo? }],
+    number?, due_date?, description?, memo?, document_id?, currency? },
+    user)` posts one entry (each line debited, the vendor's own account
+    credited with the total), tags it `unpaid` and returns the bill: `{ id,
+    vendor: { id, name }, number, bill_date, due_date, currency,
+    description, memo, total_cents, paid_cents, left_cents, status ("open" |
+    "partially_paid" | "paid" | "void"), overdue, entry_id, void_entry_id,
+    document_id, module_id, lines, payments, href }`. `number` is the
+    vendor's own and unique per vendor among bills that aren't void (the
+    same bill twice is a 409, so look first with `ctx.bills.list({
+    entity_id, q: number })`). `ctx.bills.pay(id, { account_code,
+    entry_date, amount_cents, reference?, description? }, user)` posts a
+    payment (in part or in full, never more than `left_cents`);
+    `ctx.bills.pay(id, { entry_id, amount_cents? }, user)` links an entry
+    already in the books instead; `ctx.bills.removePayment(id,
+    paymentEntryId, user)` takes one off. `ctx.bills.update(id, { ...any
+    create field, reason? }, user)` changes it (`lines` replaces them all;
+    lines, vendor and date only while nothing is paid: 409 otherwise).
+    `ctx.bills.void(id, { reason?, entry_date? }, user)` reverses its entry
+    and is refused (409) while payments count. `ctx.bills.get(id)`,
+    `ctx.bills.list({ status?: "all" | "open" | "overdue" |
+    "partially_paid" | "paid" | "void", entity_id?, from?, to?, q?, limit?,
+    offset? })` read them; `ctx.bills.onChange(fn)` hears `{ bill_id,
+    action: "created" | "updated" | "paid" | "payment_removed" | "voided",
+    entry_id, module_id }` for every bill, whoever changed it. Keep your
+    own table for what only your module knows, keyed by the bill's `id`.
   - **A vendor's (or customer's) statement of account** (Ledger ≥ 0.34.0)
     is not a bill: don't post anything for it. Reconcile it against the
     vendor's own account on Ledger's Reconcile page:

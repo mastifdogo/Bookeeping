@@ -69,6 +69,16 @@ async function putBack(tx: Queryable, id: bigint, table: string, key: string): P
 	);
 }
 
+/** Bills whose entry (or its void) was deleted point at it again once it is back. */
+async function putBackBills(tx: Queryable, id: bigint): Promise<void> {
+	await tx.query(
+		`UPDATE bills b SET entry_id = coalesce(b.entry_id, k.entry_id), void_entry_id = coalesce(b.void_entry_id, k.void_entry_id)
+		   FROM jsonb_to_recordset((SELECT coalesce(undo->'bills', '[]'::jsonb) FROM root_actions WHERE id = $1)) AS k(id bigint, entry_id bigint, void_entry_id bigint)
+		  WHERE b.id = k.id`,
+		[id],
+	);
+}
+
 /** Links between entries come back where the entry at the other end is still there. */
 async function putBackRelations(tx: Queryable, id: bigint): Promise<void> {
 	await tx.query(
@@ -160,6 +170,7 @@ export async function rootDeleteAccount(app: App, code: string, user: User): Pro
 		await keep(tx, id, "code_changes", `SELECT * FROM account_code_changes WHERE account_id = $2`, [a]);
 		await keep(tx, id, "tags", `SELECT * FROM journal_entry_tags WHERE entry_id = ANY($2::bigint[])`, [e]);
 		await keep(tx, id, "relations", `SELECT * FROM journal_entry_relations WHERE entry_id = ANY($2::bigint[]) OR related_id = ANY($2::bigint[])`, [e]);
+		await keep(tx, id, "bills", `SELECT id, entry_id, void_entry_id FROM bills WHERE entry_id = ANY($2::bigint[]) OR void_entry_id = ANY($2::bigint[])`, [e]);
 		await tx.query(`DELETE FROM journal_entry_relations WHERE entry_id = ANY($1::bigint[]) OR related_id = ANY($1::bigint[])`, [e]);
 		await tx.query(`DELETE FROM journal_entry_tags WHERE entry_id = ANY($1::bigint[])`, [e]);
 
@@ -462,6 +473,7 @@ export async function reverseRootAction(app: App, scope: RootAction["scope"], id
 			await putBack(tx, id, "account_code_changes", "code_changes");
 			await putBack(tx, id, "journal_entry_tags", "tags");
 			await putBackRelations(tx, id);
+			await putBackBills(tx, id);
 			const acc = `(SELECT (undo->'account'->0->>'id')::bigint FROM root_actions WHERE id = $1)`;
 			await tx.query(`UPDATE accounts SET parent_id = ${acc} WHERE id IN (SELECT (c->>'id')::bigint FROM jsonb_array_elements((SELECT undo->'children' FROM root_actions WHERE id = $1)) c)`, [id]);
 			await tx.query(`UPDATE documents SET account_id = ${acc} WHERE id IN (SELECT (c->>'id')::bigint FROM jsonb_array_elements((SELECT undo->'documents' FROM root_actions WHERE id = $1)) c)`, [id]);
@@ -487,6 +499,7 @@ async function putBackEntries(tx: Queryable, id: bigint): Promise<void> {
 	await putBack(tx, id, "journal_entry_links", "links");
 	await putBack(tx, id, "journal_entry_tags", "tags");
 	await putBackRelations(tx, id);
+	await putBackBills(tx, id);
 }
 
 /** Deletes a journal entry whole (with the entry that reverses it, or that it reverses). */
@@ -507,6 +520,7 @@ export async function rootDeleteEntry(app: App, entryId: bigint, user: User): Pr
 		await keep(tx, id, "links", `SELECT * FROM journal_entry_links WHERE entry_id = ANY($2::bigint[])`, [e]);
 		await keep(tx, id, "tags", `SELECT * FROM journal_entry_tags WHERE entry_id = ANY($2::bigint[])`, [e]);
 		await keep(tx, id, "relations", `SELECT * FROM journal_entry_relations WHERE entry_id = ANY($2::bigint[]) OR related_id = ANY($2::bigint[])`, [e]);
+		await keep(tx, id, "bills", `SELECT id, entry_id, void_entry_id FROM bills WHERE entry_id = ANY($2::bigint[]) OR void_entry_id = ANY($2::bigint[])`, [e]);
 		await tx.query(`DELETE FROM journal_entry_relations WHERE entry_id = ANY($1::bigint[]) OR related_id = ANY($1::bigint[])`, [e]);
 		await tx.query(`DELETE FROM journal_entry_tags WHERE entry_id = ANY($1::bigint[])`, [e]);
 		await tx.query(`DELETE FROM reconciliation_lines WHERE transaction_id IN (SELECT id FROM transactions WHERE journal_entry_id = ANY($1::bigint[]))`, [e]);

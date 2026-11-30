@@ -85,6 +85,7 @@ tags:
   - name: Journal Entries
   - name: Reports
   - name: Reconciliation
+  - name: Bills
   - name: Files
   - name: Modules
   - name: Users
@@ -1240,7 +1241,8 @@ paths:
                       allOf: [{ $ref: '#/components/schemas/Cents' }]
                       description: What is owed, more than zero
                     description: { type: string, maxLength: 500 }
-                    reference: { type: string, maxLength: 100 }
+                    reference: { type: string, maxLength: 100, description: "The statement's number, kept as the bill's number" }
+                    due_date: { type: string, format: date }
       responses:
         '200':
           description: Finished
@@ -1252,6 +1254,7 @@ paths:
                   - type: object
                     properties:
                       bill_entry_id: { type: integer, description: The bill's journal entry, when one was asked for }
+                      bill_id: { type: integer, description: The bill (Bills page), when one was asked for }
         '409': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }
 
@@ -2684,6 +2687,165 @@ paths:
         '422': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }
 
+  /bills:
+    get:
+      tags: [Bills]
+      operationId: listBills
+      summary: Bills, newest first
+      description: |
+        A bill is a vendor's invoice posted as one journal entry (its lines
+        debited, the vendor's own account under accounts payable credited).
+        What is paid comes from entries linked to it as payments.
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [all, open, overdue, partially_paid, paid, void], default: all }, description: 'open: open or partially paid' }
+        - { name: entity_id, in: query, schema: { type: integer }, description: The vendor }
+        - { name: from, in: query, schema: { type: string, format: date }, description: Bill date from }
+        - { name: to, in: query, schema: { type: string, format: date }, description: Bill date to }
+        - { name: q, in: query, schema: { type: string }, description: 'Number, vendor or description contains' }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 200 } }
+        - { name: offset, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/Bill' } }
+        '422': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Bills]
+      operationId: createBill
+      summary: Enter a bill (posts its entry, tagged unpaid)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BillCreate' }
+      responses:
+        '201':
+          description: The bill
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillDetail' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /bills/{billId}:
+    parameters:
+      - { name: billId, in: path, required: true, schema: { type: integer } }
+    get:
+      tags: [Bills]
+      operationId: getBill
+      summary: A bill with its lines and payments
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillDetail' }
+        '404': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+    patch:
+      tags: [Bills]
+      operationId: updateBill
+      summary: Change a bill
+      description: |
+        Number, description, due date, memo and document can change until it
+        is void. Its lines, vendor and bill date only while no payment counts:
+        the entry is edited in place (logged), or reversed and posted again
+        when lines are added or taken away or the vendor changes with them.
+        lines replaces all of its lines.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BillUpdate' }
+      responses:
+        '200':
+          description: The bill
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillDetail' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /bills/{billId}/payments:
+    parameters:
+      - { name: billId, in: path, required: true, schema: { type: integer } }
+    post:
+      tags: [Bills]
+      operationId: payBill
+      summary: Pay a bill, in full or in part
+      description: |
+        With account_code, entry_date and amount_cents a payment is posted
+        (the vendor's own account debited, the bank or card credited) and
+        linked to the bill. With entry_id an entry already in the books is
+        linked as a payment (amount_cents: how much of it; all of it when left
+        out). Never more than is left to pay.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BillPay' }
+      responses:
+        '200':
+          description: The bill
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillDetail' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /bills/{billId}/payments/{entryId}:
+    parameters:
+      - { name: billId, in: path, required: true, schema: { type: integer } }
+      - { name: entryId, in: path, required: true, schema: { type: integer } }
+    delete:
+      tags: [Bills]
+      operationId: removeBillPayment
+      summary: Take a payment off a bill (the payment entry stays in the books)
+      responses:
+        '200':
+          description: The bill
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillDetail' }
+        '404': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /bills/{billId}/void:
+    parameters:
+      - { name: billId, in: path, required: true, schema: { type: integer } }
+    post:
+      tags: [Bills]
+      operationId: voidBill
+      summary: Void a bill (its entry is reversed); refused while payments count
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason: { type: string, maxLength: 500 }
+                entry_date: { type: string, format: date, description: "The reversal's date; the bill's date when left out" }
+      responses:
+        '200':
+          description: The bill
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BillDetail' }
+        '409': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+
   /search:
     get:
       tags: [Reports]
@@ -3842,6 +4004,118 @@ components:
         owed_cents:
           allOf: [{ $ref: '#/components/schemas/SignedCents' }]
           description: What the customer owes (role customer) or what the vendor is owed (role vendor); negative when it is the other way round
+    BillLineInput:
+      type: object
+      required: [account_code, amount_cents]
+      additionalProperties: false
+      properties:
+        account_code: { $ref: '#/components/schemas/AccountCode' }
+        amount_cents:
+          allOf: [{ $ref: '#/components/schemas/SignedCents' }]
+          description: 'Debited; negative for a credit (a discount, say). Not zero'
+        memo: { type: string, maxLength: 500 }
+    BillCreate:
+      type: object
+      required: [entity_id, bill_date, lines]
+      additionalProperties: false
+      properties:
+        entity_id: { type: integer, description: The vendor }
+        number: { type: string, maxLength: 100, description: "The vendor's number for it; unique per vendor among bills that aren't void" }
+        bill_date: { type: string, format: date }
+        due_date: { type: string, format: date, nullable: true }
+        currency: { type: string, description: "Left out: the first line's account's" }
+        description: { type: string, maxLength: 500, description: 'Left out: "Bill <number> - <vendor>"' }
+        memo: { type: string, maxLength: 2000 }
+        document_id: { type: integer, nullable: true, description: The bill itself under Documents }
+        lines: { type: array, minItems: 1, maxItems: 100, items: { $ref: '#/components/schemas/BillLineInput' } }
+    BillUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        entity_id: { type: integer }
+        number: { type: string, maxLength: 100 }
+        bill_date: { type: string, format: date }
+        due_date: { type: string, format: date, nullable: true }
+        description: { type: string, maxLength: 500 }
+        memo: { type: string, maxLength: 2000 }
+        document_id: { type: integer, nullable: true }
+        lines: { type: array, minItems: 1, maxItems: 100, items: { $ref: '#/components/schemas/BillLineInput' } }
+        reason: { type: string, maxLength: 500, description: "Logged with the entry's edit" }
+    BillPay:
+      type: object
+      additionalProperties: false
+      properties:
+        account_code:
+          allOf: [{ $ref: '#/components/schemas/AccountCode' }]
+          description: The bank or credit card account it is paid from
+        entry_date: { type: string, format: date }
+        amount_cents: { $ref: '#/components/schemas/Cents' }
+        reference: { type: string, maxLength: 100 }
+        description: { type: string, maxLength: 500 }
+        entry_id: { type: integer, description: 'Instead: an entry already in the books that pays it' }
+        note: { type: string, maxLength: 200 }
+    Bill:
+      type: object
+      required: [id, vendor, number, bill_date, due_date, currency, description, memo, total_cents, paid_cents, left_cents, status, overdue, entry_id, void_entry_id, voided_at, voided_by, void_reason, document_id, document_title, module_id, created_by, created_at, updated_at]
+      properties:
+        id: { type: integer }
+        vendor:
+          type: object
+          required: [id, name]
+          properties:
+            id: { type: integer }
+            name: { type: string }
+        number: { type: string }
+        bill_date: { type: string, format: date }
+        due_date: { type: string, format: date, nullable: true }
+        currency: { type: string }
+        description: { type: string }
+        memo: { type: string }
+        total_cents: { $ref: '#/components/schemas/Cents' }
+        paid_cents: { $ref: '#/components/schemas/Cents' }
+        left_cents: { $ref: '#/components/schemas/Cents' }
+        status: { type: string, enum: [open, partially_paid, paid, void] }
+        overdue: { type: boolean, description: Past its due date and not paid in full }
+        entry_id: { type: integer, nullable: true }
+        void_entry_id: { type: integer, nullable: true }
+        voided_at: { type: string, format: date-time, nullable: true }
+        voided_by: { type: string, nullable: true }
+        void_reason: { type: string }
+        document_id: { type: integer, nullable: true }
+        document_title: { type: string, nullable: true }
+        module_id: { type: string, nullable: true, description: 'The module that made it; null: a person' }
+        created_by: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    BillDetail:
+      allOf:
+        - { $ref: '#/components/schemas/Bill' }
+        - type: object
+          required: [lines, payments]
+          properties:
+            lines:
+              type: array
+              items:
+                type: object
+                required: [line_number, account_code, account_name, amount_cents, memo]
+                properties:
+                  line_number: { type: integer }
+                  account_code: { type: string }
+                  account_name: { type: string }
+                  amount_cents: { $ref: '#/components/schemas/SignedCents' }
+                  memo: { type: string }
+            payments:
+              type: array
+              items:
+                type: object
+                required: [entry_id, entry_date, description, amount_cents, counted, note]
+                properties:
+                  entry_id: { type: integer }
+                  entry_date: { type: string, format: date }
+                  description: { type: string }
+                  amount_cents: { $ref: '#/components/schemas/Cents' }
+                  counted: { type: boolean, description: False once the payment is reversed }
+                  note: { type: string }
     EntityPayment:
       type: object
       required: [role, account_code, entry_date, amount_cents]

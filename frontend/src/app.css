@@ -174,13 +174,15 @@ button:hover:not(:disabled),
 	background: var(--row-hover);
 	text-decoration: none;
 }
-button.primary {
+button.primary,
+.button.primary {
 	background: var(--accent);
 	border-color: var(--accent);
 	color: var(--accent-text);
 	font-weight: 600;
 }
-button.primary:hover:not(:disabled) {
+button.primary:hover:not(:disabled),
+.button.primary:hover {
 	filter: brightness(1.08);
 	background: var(--accent);
 }
@@ -421,4 +423,38 @@ html.in-pane:not(.root) body {
 .badge.tag.extracted {
 	background: var(--ok-bg);
 	color: var(--ok);
+}
+
+/* A choice of a few, side by side (radio buttons in labels; the chosen label has class "on"). */
+.segmented {
+	display: inline-flex;
+	flex-wrap: wrap;
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	overflow: hidden;
+}
+.segmented label {
+	display: flex;
+	flex-direction: row;
+	align-items: center;
+	padding: 0.35rem 0.8rem;
+	cursor: pointer;
+	color: var(--text);
+	border-right: 1px solid var(--border);
+}
+.segmented label:last-child {
+	border-right: none;
+}
+.segmented label.on {
+	background: var(--accent);
+	color: var(--accent-text);
+}
+.segmented input {
+	position: absolute;
+	opacity: 0;
+	pointer-events: none;
+}
+.segmented label:has(input:focus-visible) {
+	outline: 2px solid var(--accent);
+	outline-offset: -2px;
 }

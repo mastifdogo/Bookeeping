@@ -1762,6 +1762,121 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/bills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Bills, newest first
+         * @description A bill is a vendor's invoice posted as one journal entry (its lines
+         *     debited, the vendor's own account under accounts payable credited).
+         *     What is paid comes from entries linked to it as payments.
+         */
+        get: operations["listBills"];
+        put?: never;
+        /** Enter a bill (posts its entry, tagged unpaid) */
+        post: operations["createBill"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/bills/{billId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                billId: number;
+            };
+            cookie?: never;
+        };
+        /** A bill with its lines and payments */
+        get: operations["getBill"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Change a bill
+         * @description Number, description, due date, memo and document can change until it
+         *     is void. Its lines, vendor and bill date only while no payment counts:
+         *     the entry is edited in place (logged), or reversed and posted again
+         *     when lines are added or taken away or the vendor changes with them.
+         *     lines replaces all of its lines.
+         */
+        patch: operations["updateBill"];
+        trace?: never;
+    };
+    "/bills/{billId}/payments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                billId: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Pay a bill, in full or in part
+         * @description With account_code, entry_date and amount_cents a payment is posted
+         *     (the vendor's own account debited, the bank or card credited) and
+         *     linked to the bill. With entry_id an entry already in the books is
+         *     linked as a payment (amount_cents: how much of it; all of it when left
+         *     out). Never more than is left to pay.
+         */
+        post: operations["payBill"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/bills/{billId}/payments/{entryId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                billId: number;
+                entryId: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Take a payment off a bill (the payment entry stays in the books) */
+        delete: operations["removeBillPayment"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/bills/{billId}/void": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                billId: number;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Void a bill (its entry is reversed); refused while payments count */
+        post: operations["voidBill"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/search": {
         parameters: {
             query?: never;
@@ -2668,6 +2783,112 @@ export interface components {
             currency: components["schemas"]["Currency"];
             /** @description What the customer owes (role customer) or what the vendor is owed (role vendor); negative when it is the other way round */
             owed_cents: components["schemas"]["SignedCents"];
+        };
+        BillLineInput: {
+            account_code: components["schemas"]["AccountCode"];
+            /** @description Debited; negative for a credit (a discount, say). Not zero */
+            amount_cents: components["schemas"]["SignedCents"];
+            memo?: string;
+        };
+        BillCreate: {
+            /** @description The vendor */
+            entity_id: number;
+            /** @description The vendor's number for it; unique per vendor among bills that aren't void */
+            number?: string;
+            /** Format: date */
+            bill_date: string;
+            /** Format: date */
+            due_date?: string | null;
+            /** @description Left out: the first line's account's */
+            currency?: string;
+            /** @description Left out: "Bill <number> - <vendor>" */
+            description?: string;
+            memo?: string;
+            /** @description The bill itself under Documents */
+            document_id?: number | null;
+            lines: components["schemas"]["BillLineInput"][];
+        };
+        BillUpdate: {
+            entity_id?: number;
+            number?: string;
+            /** Format: date */
+            bill_date?: string;
+            /** Format: date */
+            due_date?: string | null;
+            description?: string;
+            memo?: string;
+            document_id?: number | null;
+            lines?: components["schemas"]["BillLineInput"][];
+            /** @description Logged with the entry's edit */
+            reason?: string;
+        };
+        BillPay: {
+            /** @description The bank or credit card account it is paid from */
+            account_code?: components["schemas"]["AccountCode"];
+            /** Format: date */
+            entry_date?: string;
+            amount_cents?: components["schemas"]["Cents"];
+            reference?: string;
+            description?: string;
+            /** @description Instead: an entry already in the books that pays it */
+            entry_id?: number;
+            note?: string;
+        };
+        Bill: {
+            id: number;
+            vendor: {
+                id: number;
+                name: string;
+            };
+            number: string;
+            /** Format: date */
+            bill_date: string;
+            /** Format: date */
+            due_date: string | null;
+            currency: string;
+            description: string;
+            memo: string;
+            total_cents: components["schemas"]["Cents"];
+            paid_cents: components["schemas"]["Cents"];
+            left_cents: components["schemas"]["Cents"];
+            /** @enum {string} */
+            status: "open" | "partially_paid" | "paid" | "void";
+            /** @description Past its due date and not paid in full */
+            overdue: boolean;
+            entry_id: number | null;
+            void_entry_id: number | null;
+            /** Format: date-time */
+            voided_at: string | null;
+            voided_by: string | null;
+            void_reason: string;
+            document_id: number | null;
+            document_title: string | null;
+            /** @description The module that made it; null: a person */
+            module_id: string | null;
+            created_by: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        BillDetail: components["schemas"]["Bill"] & {
+            lines: {
+                line_number: number;
+                account_code: string;
+                account_name: string;
+                amount_cents: components["schemas"]["SignedCents"];
+                memo: string;
+            }[];
+            payments: {
+                entry_id: number;
+                /** Format: date */
+                entry_date: string;
+                description: string;
+                amount_cents: components["schemas"]["Cents"];
+                /** @description False once the payment is reversed */
+                counted: boolean;
+                note: string;
+            }[];
         };
         EntityPayment: {
             /**
@@ -5253,7 +5474,10 @@ export interface operations {
                         /** @description What is owed, more than zero */
                         amount_cents: components["schemas"]["Cents"];
                         description?: string;
+                        /** @description The statement's number, kept as the bill's number */
                         reference?: string;
+                        /** Format: date */
+                        due_date?: string;
                     };
                 };
             };
@@ -5268,6 +5492,8 @@ export interface operations {
                     "application/json": components["schemas"]["ReconciliationDetail"] & {
                         /** @description The bill's journal entry */
                         bill_entry_id?: number;
+                        /** @description The bill (Bills page) */
+                        bill_id?: number;
                     };
                 };
             };
@@ -7087,6 +7313,212 @@ export interface operations {
                 };
             };
             422: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listBills: {
+        parameters: {
+            query?: {
+                /** @description open: open or partially paid */
+                status?: "all" | "open" | "overdue" | "partially_paid" | "paid" | "void";
+                /** @description The vendor */
+                entity_id?: number;
+                /** @description Bill date from */
+                from?: string;
+                /** @description Bill date to */
+                to?: string;
+                /** @description Number, vendor or description contains */
+                q?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["Bill"][];
+                    };
+                };
+            };
+            422: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    createBill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BillCreate"];
+            };
+        };
+        responses: {
+            /** @description The bill */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BillDetail"];
+                };
+            };
+            409: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getBill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                billId: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BillDetail"];
+                };
+            };
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    updateBill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                billId: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BillUpdate"];
+            };
+        };
+        responses: {
+            /** @description The bill */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BillDetail"];
+                };
+            };
+            409: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    payBill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                billId: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BillPay"];
+            };
+        };
+        responses: {
+            /** @description The bill */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BillDetail"];
+                };
+            };
+            409: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    removeBillPayment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                billId: number;
+                entryId: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The bill */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BillDetail"];
+                };
+            };
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    voidBill: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                billId: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    reason?: string;
+                    /**
+                     * Format: date
+                     * @description The reversal's date; the bill's date when left out
+                     */
+                    entry_date?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description The bill */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BillDetail"];
+                };
+            };
+            409: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
     };

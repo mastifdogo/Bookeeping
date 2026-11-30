@@ -157,6 +157,7 @@
 						<td>{e.phone}</td>
 						<td class="num actions">
 							<a class="button" href="/journal?entity_id={e.id}">Entries</a>
+							{#if e.is_vendor}<a class="button" href="/bills?status=all&vendor={e.id}">Bills</a>{/if}
 							{#if canEdit && e.is_active}
 								{#if e.is_vendor}<a class="button" href="/journal/new?type=pay-bill&entity={e.id}">Pay bill</a>{/if}
 								{#if e.is_customer}<a class="button" href="/journal/new?type=receive-payment&entity={e.id}">Receive payment</a>{/if}

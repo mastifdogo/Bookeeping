@@ -202,7 +202,7 @@ export async function paymentsOf(app: App, entryId: bigint): Promise<EntryPaymen
  * partially_paid or paid (each takes the other two off). `left`: the entry
  * had payments and its last one was just taken off, so it is unpaid again.
  */
-async function syncPaidTag(app: App, entryId: bigint, by: { moduleId: string | null; userId: number | null }, left = false): Promise<void> {
+export async function syncPaidTag(app: App, entryId: bigint, by: { moduleId: string | null; userId: number | null }, left = false): Promise<void> {
 	const p = await paymentsOf(app, entryId);
 	if (!p && !left) return;
 	await setTag(app, entryId, { tag: p?.status ?? "unpaid" }, by);

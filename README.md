@@ -170,6 +170,7 @@ backend/src/orgs.ts       Organizations: per-organization databases and request 
 backend/src/reports.ts    Balance sheet and income statement
 backend/src/dashboard.ts  Dashboard summary, notifications and to-dos
 backend/src/reconcile.ts  Reconciling accounts against statements
+backend/src/bills.ts      Bills: entered, changed, paid (in parts) and voided
 backend/src/statement-reading.ts  A statement is read (from what was already extracted, else by the AI); its lines are matched to the books
 backend/src/backup.ts     `ledger backup run`: dumps to an SMB share and/or Google Drive
 backend/src/restore.ts    Settings → Backups → Restore (per organization): the app's part and root's (`ledger update run`)
@@ -466,10 +467,20 @@ Auto sort starts it from a statement it received. When it is finished,
 bills and payments not ticked stay in the vendor's account (on a bank
 account they would move to Unreconciled).
 
+**Bills.** The **Bills** page keeps vendors' bills: the vendor, their
+number, bill and due dates, the lines (what each part is for) and the bill
+itself under Documents. Entering one posts its entry (the lines debited,
+the vendor's own account under accounts payable credited). **Pay** pays it
+from a bank or card account, all at once or in parts, or links a payment
+already in the books; the bill reads open, partially paid, paid or
+overdue. While nothing is paid a bill can still change; **Void** reverses
+it, once its payments are taken off. Modules use the same bills
+(`ctx.bills`, see docs/MODULES.md).
+
 **A credit card's bill.** Reconciling a credit card (or another liability
 account), **Finish and create bill** finishes the reconciliation and, in
-the same step, posts a bill for the statement balance from the card issuer
-(a vendor): the card is debited and the vendor's own account under
+the same step, enters a bill (on the Bills page) for the statement balance
+from the card issuer (a vendor): the card is debited and the vendor's own account under
 accounts payable credited, dated after the statement. Pay it later with
 **Pay bill**; the payment is ticked on the next statement.
 

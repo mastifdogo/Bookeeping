@@ -315,7 +315,7 @@ export function decodeReconciliationFinish(v: unknown): { postDifference: boolea
 	const p = "ReconciliationFinish.";
 	const out: { postDifference: boolean; bill?: import("./reconcile.ts").ReconciliationBill } = { postDifference: bool(o, "post_difference", p) === true };
 	if (o.bill !== undefined && o.bill !== null) {
-		const b = object(o.bill, `${p}bill`, ["entity_id", "entry_date", "amount_cents", "description", "reference"]);
+		const b = object(o.bill, `${p}bill`, ["entity_id", "entry_date", "amount_cents", "description", "reference", "due_date"]);
 		const q = `${p}bill.`;
 		const id = int64(b, "entity_id", q);
 		out.bill = {
@@ -324,7 +324,82 @@ export function decodeReconciliationFinish(v: unknown): { postDifference: boolea
 			amount_cents: int64(b, "amount_cents", q) ?? 0n,
 			description: str(b, "description", q),
 			reference: str(b, "reference", q),
+			due_date: date(b, "due_date") ?? null,
 		};
 	}
 	return out;
+}
+
+/** An id that fits a JS number (0 when absent or out of range: the caller reports "no such …"). */
+function smallId(o: Record<string, unknown>, key: string, path: string): number | undefined {
+	const n = int64(o, key, path);
+	if (n === undefined) return undefined;
+	return n > BigInt(Number.MAX_SAFE_INTEGER) || n < 0n ? 0 : Number(n);
+}
+
+function billLines(o: Record<string, unknown>, path: string): import("./bills.ts").BillLineInput[] | undefined {
+	const v = o.lines;
+	if (v === undefined || v === null) return undefined;
+	if (!Array.isArray(v)) throw mismatch(v, `${path}lines`, "array");
+	return v.map((x, i) => {
+		const l = object(x, `${path}lines[${i}]`, ["account_code", "amount_cents", "memo"]);
+		const q = `${path}lines[${i}].`;
+		return { account_code: str(l, "account_code", q) ?? "", amount_cents: int64(l, "amount_cents", q) ?? 0n, memo: str(l, "memo", q) };
+	});
+}
+
+/** null stays null (clears it); absent is undefined. */
+function nullableDate(o: Record<string, unknown>, key: string): string | null | undefined {
+	return o[key] === null ? null : date(o, key);
+}
+
+export function decodeBillCreate(v: unknown): import("./bills.ts").BillCreate {
+	const o = object(v, "BillCreate", ["entity_id", "number", "bill_date", "due_date", "currency", "description", "memo", "document_id", "lines"]);
+	const p = "BillCreate.";
+	return {
+		entity_id: smallId(o, "entity_id", p) ?? 0,
+		number: str(o, "number", p),
+		bill_date: date(o, "bill_date") ?? "",
+		due_date: nullableDate(o, "due_date"),
+		currency: str(o, "currency", p),
+		description: str(o, "description", p),
+		memo: str(o, "memo", p),
+		document_id: o.document_id === null ? null : smallId(o, "document_id", p),
+		lines: billLines(o, p) ?? [],
+	};
+}
+
+export function decodeBillUpdate(v: unknown): import("./bills.ts").BillUpdate {
+	const o = object(v, "BillUpdate", ["entity_id", "number", "bill_date", "due_date", "description", "memo", "document_id", "lines", "reason"]);
+	const p = "BillUpdate.";
+	return {
+		entity_id: smallId(o, "entity_id", p),
+		number: str(o, "number", p),
+		bill_date: date(o, "bill_date"),
+		due_date: nullableDate(o, "due_date"),
+		description: str(o, "description", p),
+		memo: str(o, "memo", p),
+		document_id: o.document_id === null ? null : smallId(o, "document_id", p),
+		lines: billLines(o, p),
+		reason: str(o, "reason", p),
+	};
+}
+
+export function decodeBillPay(v: unknown): import("./bills.ts").BillPay {
+	const o = object(v, "BillPay", ["account_code", "entry_date", "amount_cents", "reference", "description", "entry_id", "note"]);
+	const p = "BillPay.";
+	return {
+		account_code: str(o, "account_code", p),
+		entry_date: date(o, "entry_date"),
+		amount_cents: int64(o, "amount_cents", p),
+		reference: str(o, "reference", p),
+		description: str(o, "description", p),
+		entry_id: smallId(o, "entry_id", p),
+		note: str(o, "note", p),
+	};
+}
+
+export function decodeBillVoid(v: unknown): { reason?: string; entry_date?: string } {
+	const o = object(v, "BillVoid", ["reason", "entry_date"]);
+	return { reason: str(o, "reason", "BillVoid."), entry_date: date(o, "entry_date") };
 }

@@ -5,6 +5,7 @@ import { listTags, removeTag, removeTags, setTag, setTags } from "./tags.ts";
 import { relateEntries, unrelateEntries } from "./related.ts";
 import { backgroundImage, chooseBackground, dimBackground, getBackground, removeBackground, searchWallhaven } from "./wallhaven.ts";
 import { MAX_CENTS } from "./money.ts";
+import { createBill, getBill, listBills, payBill, removeBillPayment, updateBill, voidBill } from "./bills.ts";
 import { closeSession, consoleOpen, emit, installConsole, listen, onSessionClose, withConsoleContext } from "./console.ts";
 import { leaveRootMode, listRootActions, previewAccountDelete, requireRoot, reverseRootAction, RootNotIntactError, rootDeleteAccount, rootDeleteEntry, rootDeleteLine, rootDeleteUser, rootProblems, rootRenameUser, rootUpdateAccount, rootUpdateLine } from "./root.ts";
 import { moveUnreconciledLine, unreconciledSummary } from "./unreconciled.ts";
@@ -44,6 +45,10 @@ import {
 	decodeReconciliationUpdate,
 	decodeClearedChange,
 	decodeReconciliationFinish,
+	decodeBillCreate,
+	decodeBillUpdate,
+	decodeBillPay,
+	decodeBillVoid,
 	parseJson,
 	plainJson,
 } from "./decode.ts";
@@ -1047,6 +1052,54 @@ async function handleUpdateEntity(c: Ctx): Promise<void> {
 async function handleEntityAccount(c: Ctx): Promise<void> {
 	const b = await decodeBody(c, true, objectBody(["role", "currency"]));
 	writeJSON(c.res, 200, await entityAccount(c.app, entityIdParam(c), String(b.role ?? ""), String(b.currency ?? "")));
+}
+
+// --- Bills -----------------------------------------------------------------
+
+function billIdParam(c: Ctx, name = "billId"): number {
+	const n = /^[1-9][0-9]{0,15}$/.test(c.params[name] ?? "") ? Number(c.params[name]) : NaN;
+	if (!Number.isSafeInteger(n)) throw new NotFoundError();
+	return n;
+}
+
+const userBy = (c: Ctx) => ({ moduleId: null, userId: c.user!.id });
+
+async function handleListBills(c: Ctx): Promise<void> {
+	const [from, to] = queryDateRange(c.query);
+	const v = new ValidationError();
+	const entity = c.query.get("entity_id") ?? "";
+	const entityId = entity === "" ? null : atoi(entity);
+	if (entityId !== null && entityId < 1) v.add("entity_id", "must be a vendor's id");
+	if (entity !== "" && entityId === null) v.add("entity_id", "must be a vendor's id");
+	const limit = atoi(c.query.get("limit") ?? "") ?? 200;
+	const offset = atoi(c.query.get("offset") ?? "") ?? 0;
+	v.throwIfAny();
+	const data = await listBills(c.app, { entity_id: entityId, status: c.query.get("status") || "all", from, to, q: (c.query.get("q") ?? "").trim().slice(0, 200) || null, limit, offset });
+	writeJSON(c.res, 200, { data });
+}
+
+async function handleCreateBill(c: Ctx): Promise<void> {
+	writeJSON(c.res, 201, await createBill(c.app, await decodeBody(c, true, decodeBillCreate), userBy(c)));
+}
+
+async function handleGetBill(c: Ctx): Promise<void> {
+	writeJSON(c.res, 200, await getBill(c.app, billIdParam(c)));
+}
+
+async function handleUpdateBill(c: Ctx): Promise<void> {
+	writeJSON(c.res, 200, await updateBill(c.app, billIdParam(c), await decodeBody(c, true, decodeBillUpdate), userBy(c)));
+}
+
+async function handlePayBill(c: Ctx): Promise<void> {
+	writeJSON(c.res, 200, await payBill(c.app, billIdParam(c), await decodeBody(c, true, decodeBillPay), userBy(c)));
+}
+
+async function handleRemoveBillPayment(c: Ctx): Promise<void> {
+	writeJSON(c.res, 200, await removeBillPayment(c.app, billIdParam(c), billIdParam(c, "entryId"), userBy(c)));
+}
+
+async function handleVoidBill(c: Ctx): Promise<void> {
+	writeJSON(c.res, 200, await voidBill(c.app, billIdParam(c), await decodeBody(c, false, decodeBillVoid), userBy(c)));
 }
 
 /** Pay bill (role vendor) and Receive payment (role customer). */
@@ -2570,6 +2623,13 @@ const ROUTES: Route[] = [
 	route("PATCH", "/entities/:entityId", true, handleUpdateEntity),
 	route("POST", "/entities/:entityId/account", true, handleEntityAccount),
 	route("POST", "/entities/:entityId/payments", true, handleEntityPayment),
+	route("GET", "/bills", true, handleListBills),
+	route("POST", "/bills", true, handleCreateBill),
+	route("GET", "/bills/:billId", true, handleGetBill),
+	route("PATCH", "/bills/:billId", true, handleUpdateBill),
+	route("POST", "/bills/:billId/payments", true, handlePayBill),
+	route("DELETE", "/bills/:billId/payments/:entryId", true, handleRemoveBillPayment),
+	route("POST", "/bills/:billId/void", true, handleVoidBill),
 
 	route("GET", "/journal-entries", true, handleListJournalEntries),
 	route("POST", "/journal-entries", true, handleCreateJournalEntry),

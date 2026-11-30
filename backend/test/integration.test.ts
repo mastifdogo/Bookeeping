@@ -1099,6 +1099,151 @@ test("reconciliation", async (t) => {
 	expectStatus(await call("POST", "/reconciliations", { account_code: "1000" }), 422);
 });
 
+test("bills: created, paid in parts, changed while unpaid, voided only when nothing is paid", async (t) => {
+	const ta = await setupTestApp(t);
+	if (!ta) return;
+	const { call } = ta;
+	await createAccount(ta, "1000", "Chequing", "asset", "CAD");
+	await createAccount(ta, "1010", "US account", "asset", "USD");
+	await createAccount(ta, "3000", "Equity", "equity", "CAD");
+	await createAccount(ta, "6100", "Supplies", "expense", "CAD");
+	await createAccount(ta, "6200", "Repairs", "expense", "CAD");
+	expectStatus(await call("POST", "/journal-entries", entry("2026-09-01", "Opening", dr("1000", 100000), cr("3000", 100000))), 201);
+	const hydro = (await call("POST", "/entities", { name: "Hydro One", is_vendor: true })).json();
+	const acme = (await call("POST", "/entities", { name: "Acme", is_customer: true })).json();
+	const staples = (await call("POST", "/entities", { name: "Staples", is_vendor: true })).json();
+
+	// Refused: not a vendor, no lines, a total of zero, an account payable as a line, a due date before the bill, another currency.
+	const base = { entity_id: hydro.id, number: "INV-1", bill_date: "2026-10-01", due_date: "2026-10-31", lines: [{ account_code: "6100", amount_cents: 8000 }, { account_code: "6200", amount_cents: 2000, memo: "fuse" }] };
+	expectStatus(await call("POST", "/bills", { ...base, entity_id: acme.id }), 422);
+	expectStatus(await call("POST", "/bills", { ...base, lines: [] }), 422);
+	expectStatus(await call("POST", "/bills", { ...base, lines: [{ account_code: "6100", amount_cents: 500 }, { account_code: "6200", amount_cents: -500 }] }), 422);
+	expectStatus(await call("POST", "/bills", { ...base, due_date: "2026-09-01" }), 422);
+	expectStatus(await call("POST", "/bills", { ...base, lines: [{ account_code: "1010", amount_cents: 500 }, { account_code: "6100", amount_cents: 500 }] }), 422);
+	expectStatus(await call("POST", "/bills", { ...base, extra: 1 }), 400);
+
+	let r = await call("POST", "/bills", base);
+	expectStatus(r, 201);
+	let b = r.json();
+	assert.deepEqual([b.status, b.total_cents, b.paid_cents, b.left_cents, b.currency, b.vendor.name, b.description], ["open", 10000, 0, 10000, "CAD", "Hydro One", "Bill INV-1 - Hydro One"]);
+	assert.deepEqual(b.lines.map((l: any) => [l.account_code, l.amount_cents, l.memo]), [["6100", 8000, ""], ["6200", 2000, "fuse"]]);
+	const id = b.id;
+	// The entry: the lines debited, Hydro's own account credited; tagged unpaid.
+	let e = (await call("GET", `/journal-entries/${b.entry_id}`)).json();
+	const own = e.lines.find((l: any) => l.credit_cents === 10000).account_code;
+	assert.equal((await call("GET", `/accounts/${own}`)).json().balance_cents, -10000);
+	assert.ok(e.tags.some((x: any) => x.tag === "unpaid"));
+	// The same number for the same vendor is refused; another vendor may have it.
+	expectStatus(await call("POST", "/bills", base), 409);
+	expectStatus(await call("POST", "/bills", { ...base, entity_id: staples.id, number: "inv-1", due_date: null }), 201);
+
+	// Changed while unpaid: amounts in place (same lines), then a line added (reposted).
+	r = await call("PATCH", `/bills/${id}`, { lines: [{ account_code: "6100", amount_cents: 9000 }, { account_code: "6200", amount_cents: 2000, memo: "fuse" }], memo: "checked" });
+	expectStatus(r, 200);
+	b = r.json();
+	assert.deepEqual([b.total_cents, b.memo, b.entry_id], [11000, "checked", e.id]);
+	r = await call("PATCH", `/bills/${id}`, { lines: [{ account_code: "6100", amount_cents: 9000 }, { account_code: "6200", amount_cents: 2000 }, { account_code: "6200", amount_cents: 1000 }], reason: "late fee" });
+	expectStatus(r, 200);
+	b = r.json();
+	assert.equal(b.total_cents, 12000);
+	assert.notEqual(b.entry_id, e.id);
+	assert.equal((await call("GET", `/journal-entries/${e.id}`)).json().reversed_by_id !== null, true);
+	assert.equal((await call("GET", `/accounts/${own}`)).json().balance_cents, -12000);
+
+	// Paid in parts: no more than is left, from a bank account in the bill's currency.
+	expectStatus(await call("POST", `/bills/${id}/payments`, { account_code: "1000", entry_date: "2026-10-10", amount_cents: 20000 }), 422);
+	expectStatus(await call("POST", `/bills/${id}/payments`, { account_code: "1010", entry_date: "2026-10-10", amount_cents: 1000 }), 422);
+	r = await call("POST", `/bills/${id}/payments`, { account_code: "1000", entry_date: "2026-10-10", amount_cents: 5000 });
+	expectStatus(r, 200);
+	b = r.json();
+	assert.deepEqual([b.status, b.paid_cents, b.left_cents, b.payments.length], ["partially_paid", 5000, 7000, 1]);
+	assert.ok((await call("GET", `/journal-entries/${b.entry_id}`)).json().tags.some((x: any) => x.tag === "partially_paid"));
+	// Now its lines, vendor and date can't change; its memo and due date can.
+	expectStatus(await call("PATCH", `/bills/${id}`, { lines: [{ account_code: "6100", amount_cents: 12000 }] }), 409);
+	expectStatus(await call("PATCH", `/bills/${id}`, { bill_date: "2026-10-02" }), 409);
+	expectStatus(await call("PATCH", `/bills/${id}`, { due_date: "2026-11-15" }), 200);
+	// And it can't be voided.
+	expectStatus(await call("POST", `/bills/${id}/void`, { reason: "duplicate" }), 409);
+
+	// An entry already in the books pays the rest.
+	const pay = (await call("POST", "/journal-entries", { ...entry("2026-10-20", "Cheque 101", dr(own, 7000), cr("1000", 7000)), entity_id: hydro.id })).json();
+	r = await call("POST", `/bills/${id}/payments`, { entry_id: pay.id });
+	expectStatus(r, 200);
+	b = r.json();
+	assert.deepEqual([b.status, b.left_cents], ["paid", 0]);
+	expectStatus(await call("POST", `/bills/${id}/payments`, { account_code: "1000", entry_date: "2026-10-21", amount_cents: 1 }), 409);
+	assert.equal((await call("GET", `/accounts/${own}`)).json().balance_cents, 0);
+
+	// Lists: by status and vendor.
+	const list = async (q: string) => (await call("GET", `/bills?${q}`)).json().data.map((x: any) => x.id);
+	assert.deepEqual(await list(`status=paid`), [id]);
+	assert.equal((await list(`status=open`)).length, 1);
+	assert.deepEqual(await list(`entity_id=${hydro.id}`), [id]);
+	expectStatus(await call("GET", "/bills?status=nope"), 422);
+
+	// Payments taken off: open again, and then it can be voided (the entry reversed).
+	for (const p of b.payments) expectStatus(await call("DELETE", `/bills/${id}/payments/${p.entry_id}`), 200);
+	b = (await call("GET", `/bills/${id}`)).json();
+	assert.deepEqual([b.status, b.paid_cents], ["open", 0]);
+	r = await call("POST", `/bills/${id}/void`, { reason: "duplicate" });
+	expectStatus(r, 200);
+	b = r.json();
+	assert.deepEqual([b.status, b.void_reason, b.voided_by, b.left_cents], ["void", "duplicate", "tester", 0]);
+	assert.equal((await call("GET", `/journal-entries/${b.void_entry_id}`)).json().reverses_id, b.entry_id);
+	expectStatus(await call("POST", `/bills/${id}/payments`, { account_code: "1000", entry_date: "2026-10-21", amount_cents: 1 }), 409);
+	expectStatus(await call("PATCH", `/bills/${id}`, { memo: "x" }), 409);
+	expectStatus(await call("POST", `/bills/${id}/void`), 409);
+	// Void, its number is free again.
+	expectStatus(await call("POST", "/bills", base), 201);
+	expectStatus(await call("GET", "/bills/999999"), 404);
+
+	// Overdue: past its due date and not paid.
+	r = await call("POST", "/bills", { entity_id: staples.id, bill_date: "2020-01-01", due_date: "2020-01-31", lines: [{ account_code: "6100", amount_cents: 100 }] });
+	assert.equal(r.json().overdue, true);
+	assert.ok((await list("status=overdue")).includes(r.json().id));
+});
+
+test("bills: a module enters, pays and voids bills with ctx.bills and hears every change", async (t) => {
+	const ta = await setupTestApp(t);
+	if (!ta) return;
+	const { app, call } = ta;
+	await createAccount(ta, "1000", "Chequing", "asset", "CAD");
+	await createAccount(ta, "3000", "Equity", "equity", "CAD");
+	await createAccount(ta, "6100", "Utilities", "expense", "CAD");
+	expectStatus(await call("POST", "/journal-entries", entry("2026-09-01", "Opening", dr("1000", 100000), cr("3000", 100000))), 201);
+	await loadModules(t, app, {
+		autobills: {
+			manifest: {},
+			code: `export default function (ctx) {
+				const heard = [];
+				ctx.bills.onChange((c) => heard.push(c.action + ":" + (c.module_id ?? "person")));
+				ctx.route("POST", "/run", async (req) => {
+					const vendor = await ctx.entities.ensure("Hydro One", "vendor");
+					const b = await ctx.bills.create({ entity_id: vendor.id, number: "H-77", bill_date: "2026-10-01", due_date: "2026-10-15",
+						lines: [{ account_code: "6100", amount_cents: "12345" }] }, req.user);
+					const half = await ctx.bills.pay(b.id, { account_code: "1000", entry_date: "2026-10-05", amount_cents: 5000 }, req.user);
+					let refused = "";
+					try { await ctx.bills.void(b.id, { reason: "test" }, req.user); } catch (err) { refused = err.message; }
+					const open = await ctx.bills.list({ status: "open", entity_id: vendor.id });
+					return { href: b.href, created_by: b.module_id, half: [half.status, half.left_cents], refused, open: open.map((x) => x.id) };
+				});
+				ctx.route("GET", "/heard", async () => heard);
+			}`,
+		},
+	});
+	let r = await call("POST", "/m/autobills/run", {});
+	expectStatus(r, 200);
+	const out = r.json();
+	assert.match(out.href, /^\/bills\/\d+$/);
+	assert.deepEqual([out.created_by, out.half, out.open.length], ["autobills", ["partially_paid", 7345], 1]);
+	assert.match(out.refused, /payments/);
+	// A person pays the rest on the Bills page: the module hears it too.
+	const id = out.open[0];
+	expectStatus(await call("POST", `/bills/${id}/payments`, { account_code: "1000", entry_date: "2026-10-09", amount_cents: 7345 }), 200);
+	await new Promise((res) => setTimeout(res, 50));
+	assert.deepEqual((await call("GET", "/m/autobills/heard")).json(), ["created:autobills", "paid:autobills", "paid:person"]);
+});
+
 test("reconciliation: a credit card can be finished with a bill for its balance, paid later with Pay bill", async (t) => {
 	const ta = await setupTestApp(t);
 	if (!ta) return;
@@ -1128,6 +1273,9 @@ test("reconciliation: a credit card can be finished with a bill for its balance,
 	assert.equal(r.json().reconciliation.status, "finished");
 	const e = (await call("GET", `/journal-entries/${r.json().bill_entry_id}`)).json();
 	assert.deepEqual([e.entry_date, e.entity.id, e.description], ["2026-10-05", bank.id, "Visa statement of September 30, 2026 - Big Bank"]);
+	// It is a bill like any other, on the Bills page.
+	const made = (await call("GET", `/bills/${r.json().bill_id}`)).json();
+	assert.deepEqual([made.entry_id, made.status, made.total_cents, made.vendor.id], [e.id, "open", 2500, bank.id]);
 	// The card is cleared and the balance waits in the vendor's own account under accounts payable.
 	assert.equal((await call("GET", "/accounts/2100")).json().balance_cents, 0);
 	const own = e.lines.find((l: any) => l.account_code !== "2100");

@@ -862,6 +862,36 @@ tags `unpaid`, `partially_paid` or `paid` on it, so modules don't work
 that out themselves: tag a new bill or invoice `unpaid`, link each payment
 as it is matched, and listen with `ctx.tags.onChange`.
 
+Since Ledger 0.38.0 Ledger keeps bills itself (its **Bills** page), and
+modules use them through `ctx.bills` instead of posting a bill's entry and
+keeping its tags:
+
+```js
+const vendor = await ctx.entities.ensure("Hydro One", "vendor");
+const bill = await ctx.bills.create({
+  entity_id: vendor.id, number: "H-77", bill_date: "2026-10-01", due_date: "2026-10-15",
+  lines: [{ account_code: "6100", amount_cents: 12345, memo: "October" }],
+  document_id,                      // optional: the bill under Documents
+}, req.user);                       // { id, status: "open", total_cents, left_cents, entry_id, href, … }
+await ctx.bills.pay(bill.id, { account_code: "1000", entry_date: "2026-10-05", amount_cents: 5000 }, req.user); // partially_paid
+await ctx.bills.pay(bill.id, { entry_id: chequeEntryId }, req.user);   // an entry already in the books pays the rest
+await ctx.bills.removePayment(bill.id, chequeEntryId, req.user);
+await ctx.bills.update(bill.id, { due_date: "2026-10-31" }, req.user);
+await ctx.bills.void(bill.id, { reason: "entered twice" }, req.user);  // refused while payments count
+await ctx.bills.list({ status: "overdue" });                           // all, open, overdue, partially_paid, paid, void
+ctx.bills.onChange(({ bill_id, action, entry_id, module_id }) => { /* created, updated, paid, payment_removed, voided */ });
+```
+
+A bill is one entry: its lines debited, the vendor's own account credited
+with the total, tagged `unpaid`. Payments are entries linked to it as
+payments, so `paid_cents`, `left_cents`, `status` and the entry's
+`unpaid` / `partially_paid` / `paid` tag follow them; `overdue` is true
+past `due_date` while something is left. `number` is unique per vendor
+among bills that aren't void. Lines, vendor and bill date can change only
+while nothing is paid (the entry is edited, logged, or reversed and posted
+again when lines are added or taken away); number, description, due date,
+memo and document any time until it is void. Voiding reverses the entry.
+
 Since Ledger 0.34.0 a module can open a reconciliation on Ledger's
 Reconcile page: `const r = await ctx.reconcile.start({ account_code,
 document_id, lines? }, user)`, then send the user to `r.href`. Use it for a

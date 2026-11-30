@@ -37,6 +37,7 @@ import { documentsFor, type DocumentInfo } from "./documents.ts";
 import { filesFor, type FileSummary } from "./module-files.ts";
 import { ONE_FILE_STORE_SINCE, storageFor } from "./module-storage.ts";
 import type { DocumentTagChange } from "./document-tags.ts";
+import { createBill, getBill, listBills, payBill, removeBillPayment, updateBill, voidBill, type BillChange, type BillCreate, type BillFilter, type BillLineInput, type BillPay, type BillUpdate } from "./bills.ts";
 import { queryRows } from "./db.ts";
 import { callImport, checkImportSpec, type ImportRow, type ImportSpec } from "./module-import.ts";
 import { currentOrg, forEachOrg, getOrganization, listOrganizations, type OrgKind } from "./orgs.ts";
@@ -100,6 +101,8 @@ export interface LoadedModule {
 	rootChecks: (() => unknown)[];
 	/** ctx.tags.onChange listeners: told of every tag set on or taken off an entry, whoever did it. */
 	tagListeners: ((change: TagChange) => unknown)[];
+	/** ctx.bills.onChange listeners: told of every bill made, changed, paid or voided, by anyone. */
+	billListeners: ((change: BillChange) => unknown)[];
 	/** ctx.search.provide functions. */
 	searchProviders: SearchProvider[];
 	/** ctx.settings.onChange listeners. */
@@ -116,6 +119,19 @@ function toCents(v: unknown, field: string): bigint {
 	if (v === undefined || v === null) return 0n;
 	throw new HttpError(400, `${field} must be a whole number of cents`);
 }
+
+/** A bill as a module gives it: amounts as numbers, strings or bigints. */
+function billInput<T extends { lines?: { account_code: string; amount_cents: unknown; memo?: string }[]; entity_id?: unknown; document_id?: unknown }>(b: T): T & { lines: BillLineInput[] } {
+	const o = (b ?? {}) as T;
+	return {
+		...o,
+		entity_id: o.entity_id === undefined ? undefined : Number(o.entity_id),
+		document_id: o.document_id === undefined || o.document_id === null ? o.document_id : Number(o.document_id),
+		lines: Array.isArray(o.lines) ? o.lines.map((l, i) => ({ account_code: String(l?.account_code ?? ""), amount_cents: toCents(l?.amount_cents, `lines[${i}].amount_cents`), memo: l?.memo })) : (o.lines as unknown as BillLineInput[]),
+	} as T & { lines: BillLineInput[] };
+}
+
+const withHref = <B extends { id: number }>(b: B) => ({ ...b, href: `/bills/${b.id}` });
 
 function toEntry(e: unknown): JournalEntryCreate {
 	const o = (e ?? {}) as Record<string, unknown>;
@@ -446,6 +462,34 @@ function makeContext(app: App, m: LoadedModule) {
 				postEntityPayment(app, Number(entityId), { ...p, amount_cents: toCents(p?.amount_cents, "amount_cents") }, actorOf(user)),
 		},
 		/**
+		 * Bills (Ledger 0.38.0): vendors' invoices kept by Ledger, shown on its
+		 * Bills page. A bill is one entry (its lines debited, the vendor's own
+		 * account credited) and is paid by entries linked to it as payments, in
+		 * full or in parts. Amounts are whole cents. Each returns the bill with
+		 * its lines and payments, and href (its page in Ledger).
+		 */
+		bills: {
+			/** { status?: "all" | "open" | "overdue" | "partially_paid" | "paid" | "void", entity_id?, from?, to?, q?, limit?, offset? }, newest first. */
+			list: (f: BillFilter = {}) => listBills(app, f ?? {}).then((bs) => bs.map(withHref)),
+			get: (billId: number) => getBill(app, Number(billId)).then(withHref),
+			/** { entity_id, bill_date, lines: [{ account_code, amount_cents, memo? }], number?, due_date?, description?, memo?, document_id?, currency? } */
+			create: (b: BillCreate, user?: { username: string }) => createBill(app, billInput(b), { moduleId: id, userId: actorOf(user) }).then(withHref),
+			/** Any of create's fields (lines replaces them all), and reason. Lines, vendor and date only while nothing is paid. */
+			update: (billId: number, b: BillUpdate, user?: { username: string }) => updateBill(app, Number(billId), billInput(b), { moduleId: id, userId: actorOf(user) }).then(withHref),
+			/** Pays it now ({ account_code, entry_date, amount_cents, reference?, description? }) or links an entry already in the books ({ entry_id, amount_cents? }). Never more than is left. */
+			pay: (billId: number, p: BillPay, user?: { username: string }) =>
+				payBill(app, Number(billId), { ...p, amount_cents: p?.amount_cents === undefined ? undefined : toCents(p.amount_cents, "amount_cents"), entry_id: p?.entry_id === undefined ? undefined : Number(p.entry_id) }, { moduleId: id, userId: actorOf(user) }).then(withHref),
+			/** Takes a payment off (the payment entry stays in the books). */
+			removePayment: (billId: number, paymentEntryId: number, user?: { username: string }) => removeBillPayment(app, Number(billId), Number(paymentEntryId), { moduleId: id, userId: actorOf(user) }).then(withHref),
+			/** Voids it ({ reason?, entry_date? }): its entry is reversed. Refused while payments count. */
+			void: (billId: number, opts: { reason?: string; entry_date?: string } = {}, user?: { username: string }) => voidBill(app, Number(billId), opts ?? {}, { moduleId: id, userId: actorOf(user) }).then(withHref),
+			/** fn({ bill_id, action: "created" | "updated" | "paid" | "payment_removed" | "voided", entry_id, module_id }) after every change, by any module or a person. */
+			onChange(fn: (change: BillChange) => unknown) {
+				if (typeof fn !== "function") throw new Error("bills.onChange: expected a function");
+				m.billListeners.push(fn);
+			},
+		},
+		/**
 		 * Reconciling an account against a statement (Ledger 0.34.0), on Ledger's
 		 * Reconcile page: the statement beside the account's lines, the matching
 		 * ones ticked, a person checks the rest and finishes.
@@ -647,6 +691,7 @@ export class ModuleHost {
 			accountCodeListeners: [],
 			rootChecks: [],
 			tagListeners: [],
+			billListeners: [],
 			importer: null,
 		};
 		this.modules.set(m.manifest.id, m);

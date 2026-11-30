@@ -95,12 +95,12 @@
 			);
 		if (bill)
 			parts.push(
-				`A bill of ${formatCents(bill.amount_cents)} ${rec.currency} from ${vendorName} dated ${bill.entry_date} is posted: ${rec.account_code} is debited and ${vendorName}'s account under accounts payable credited, until you pay it with Pay bill.`
+				`A bill of ${formatCents(bill.amount_cents)} ${rec.currency} from ${vendorName} dated ${bill.entry_date} is entered under Bills: ${rec.account_code} is debited and ${vendorName}'s account under accounts payable credited, until you pay it.`
 			);
 		if (parts.length > 0 && !confirm(`Finish this reconciliation?\n\n${parts.join('\n\n')}`)) return;
 		return run(async () => {
 			const done = unwrap(await api().POST('/reconciliations/{reconciliationId}/finish', { ...path(), body: bill ? { post_difference: off, bill } : { post_difference: off } }));
-			await goto(`/reconcile?finished=${done.reconciliation.id}${done.bill_entry_id ? `&bill=${done.bill_entry_id}` : ''}`);
+			await goto(`/reconcile?finished=${done.reconciliation.id}${done.bill_id ? `&bill=${done.bill_id}` : ''}`);
 		});
 	};
 
@@ -339,7 +339,7 @@
 		<h2 style="margin:0 0 0.5rem">Finish and create bill</h2>
 		<p class="muted small" style="margin-top:0">
 			Finishes the reconciliation and posts a bill for what is owed on this statement: {rec.account_code} is debited and the card issuer's own account under
-			accounts payable credited. Pay it later with <strong>Pay bill</strong>; the payment is then ticked on the next statement.
+			accounts payable credited. It is listed under <strong>Bills</strong>: pay it there later; the payment is then ticked on the next statement.
 		</p>
 		<div class="row">
 			<label style="flex:1; min-width:12rem">

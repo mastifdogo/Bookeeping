@@ -6,9 +6,9 @@
 
 import type { App } from "./app.ts";
 import { ensureClearingAccount } from "./accounts.ts";
-import { ensureEntityAccount } from "./entity-accounts.ts";
+import { billCreated, insertBill } from "./bills.ts";
 import { MAX_CENTS } from "./money.ts";
-import { checkText, trimSpace } from "./text.ts";
+import { trimSpace } from "./text.ts";
 import { queryRow, queryRows, withTx, type Queryable } from "./db.ts";
 import { ConflictError, NotFoundError, ValidationError } from "./errors.ts";
 import { checkLinesPostable, insertJournalEntry, jsonFieldNames, lockAccounts, validateEntry } from "./ledger.ts";
@@ -396,7 +396,7 @@ export function unreconciledAccount(app: App, currency: Currency) {
  * bill: the account is debited and the vendor's (the card issuer's) own
  * account under accounts payable credited.
  */
-export async function finishReconciliation(app: App, id: bigint, userId: number | null, opts: { postDifference?: boolean; bill?: ReconciliationBill } = {}): Promise<ReconciliationDetail & { bill_entry_id?: number }> {
+export async function finishReconciliation(app: App, id: bigint, userId: number | null, opts: { postDifference?: boolean; bill?: ReconciliationBill } = {}): Promise<ReconciliationDetail & { bill_entry_id?: number; bill_id?: number }> {
 	const pre = await loadRow(app.db, id);
 	const clearing = await unreconciledAccount(app, pre.currency);
 	const done = await withTx(app.db, {}, async (tx) => {
@@ -425,12 +425,13 @@ export async function finishReconciliation(app: App, id: bigint, userId: number 
 			await moveLines(tx, movable.map((m) => m.id), to!.id, userId, `not ticked on the statement to ${r.statement_date}`, BigInt(r.id));
 		}
 		await tx.query(`UPDATE reconciliations SET status = 'finished', finished_at = now(), finished_by = $2 WHERE id = $1`, [id, userId]);
-		const billId = opts.bill ? await postBill(tx, r, opts.bill, userId) : null;
+		const bill = opts.bill ? await postBill(tx, r, opts.bill, userId) : null;
 		const out = await getReconciliation(app, id, tx);
-		return billId === null ? out : { ...out, bill_entry_id: Number(billId) };
+		return { out, bill };
 	});
 	await syncUnreconciledLater(app);
-	return done;
+	if (done.bill) await billCreated(app, done.bill, { moduleId: null, userId });
+	return done.bill ? { ...done.out, bill_entry_id: Number(done.bill.entry), bill_id: done.bill.bill } : done.out;
 }
 
 /** A bill for a card's statement balance, made when its reconciliation is finished. */
@@ -442,40 +443,45 @@ export interface ReconciliationBill {
 	/** Positive: what is owed. */
 	amount_cents: bigint;
 	description?: string;
+	/** The statement's number, kept as the bill's number. */
 	reference?: string;
+	due_date?: string | null;
 }
 
-async function postBill(tx: Queryable, r: Row, b: ReconciliationBill, userId: number | null): Promise<bigint> {
+async function postBill(tx: Queryable, r: Row, b: ReconciliationBill, userId: number | null): Promise<{ bill: number; entry: bigint }> {
 	const v = new ValidationError();
 	if (r.account_type !== "liability" || r.entity_role !== null) v.add("bill", "a bill can only be made when reconciling a credit card or other liability account");
 	if (!b.entry_date) v.add("bill.entry_date", "is required");
 	else if (b.entry_date <= r.statement_date) v.add("bill.entry_date", `must be after the statement date (${r.statement_date}): the payment is on the next statement`);
 	if (typeof b.amount_cents !== "bigint" || b.amount_cents <= 0n) v.add("bill.amount_cents", "must be more than zero");
 	else if (b.amount_cents > MAX_CENTS) v.add("bill.amount_cents", "the amount is too large");
-	if (b.description !== undefined) checkText(v, "bill.description", b.description, 0, 500);
-	if (b.reference !== undefined) checkText(v, "bill.reference", b.reference, 0, 100);
-	const who = Number.isSafeInteger(b.entity_id) && b.entity_id > 0 ? await queryRow<{ name: string; is_vendor: boolean; is_active: boolean }>(tx, `SELECT name, is_vendor, is_active FROM entities WHERE id = $1`, [b.entity_id]) : null;
-	if (!who) v.add("bill.entity_id", "there is no such vendor");
-	else if (!who.is_vendor) v.add("bill.entity_id", `${who.name} is not a vendor`);
-	else if (!who.is_active) v.add("bill.entity_id", `${who.name} is inactive`);
 	v.throwIfAny();
-	const own = await ensureEntityAccount(tx, b.entity_id, "vendor", r.currency);
 	const label = new Date(`${r.statement_date}T00:00:00Z`).toLocaleDateString("en-CA", { month: "long", day: "numeric", year: "numeric", timeZone: "UTC" });
-	const e: JournalEntryCreate = {
-		entry_date: b.entry_date,
-		description: trimSpace(b.description ?? "") || `${r.account_name} statement of ${label} - ${who!.name}`.slice(0, 500),
-		reference: trimSpace(b.reference ?? ""),
-		entity_id: b.entity_id,
-		lines: [
-			{ account_code: r.account_code, debit_cents: b.amount_cents, credit_cents: 0n, memo: "" },
-			{ account_code: own.code, debit_cents: 0n, credit_cents: b.amount_cents, memo: "" },
-		],
-	};
-	validateEntry(v, e, jsonFieldNames);
-	const accounts = await lockAccounts(tx, [r.account_code, own.code]);
-	if (v.size === 0) checkLinesPostable(v, e, accounts, jsonFieldNames);
-	v.throwIfAny();
-	return insertJournalEntry(tx, e, accounts, null, null, userId);
+	const who = await queryRow<{ name: string }>(tx, `SELECT name FROM entities WHERE id = $1`, [Number.isSafeInteger(b.entity_id) && b.entity_id > 0 ? b.entity_id : 0]);
+	try {
+		// A bill like any other (Bills page): the card debited, the issuer's own account under accounts payable credited.
+		return await insertBill(
+			tx,
+			{
+				entity_id: b.entity_id,
+				number: b.reference,
+				bill_date: b.entry_date,
+				due_date: b.due_date ?? null,
+				currency: r.currency,
+				description: trimSpace(b.description ?? "") || `${r.account_name} statement of ${label}${who ? ` - ${who.name}` : ""}`.slice(0, 500),
+				lines: [{ account_code: r.account_code, amount_cents: b.amount_cents, memo: "" }],
+			},
+			{ moduleId: null, userId },
+		);
+	} catch (err) {
+		// Field names as the finish request has them.
+		if (err instanceof ValidationError) {
+			const out = new ValidationError();
+			for (const d of err.details) out.add(d.field ? `bill.${d.field.replace(/^lines\[0\]\./, "")}` : "bill", d.message);
+			throw out;
+		}
+		throw err;
+	}
 }
 
 async function postDifference(tx: Queryable, r: Row, d: ReconciliationDetail, clearingCode: string, userId: number | null): Promise<void> {

@@ -158,7 +158,7 @@
 		Reconciled <span class="mono">{justFinished.account_code}</span> {justFinished.account_name} to {describe(justFinished.statement_date)}, {justFinished.statement_date.slice(0, 4)}.
 		<a href="/reconcile/{justFinished.id}">Open it</a>
 		{#if data.bill}
-			<br />A bill for the balance was posted: <a href="/journal/{data.bill}">entry #{data.bill}</a>. Pay it with <a href="/journal/new?type=pay-bill">Pay bill</a>.
+			<br />A bill for the balance was entered: <a href="/bills/{data.bill}">open it to pay it</a>.
 		{/if}
 	</div>
 {/if}
