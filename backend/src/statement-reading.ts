@@ -307,7 +307,7 @@ export interface ReconciliationStart {
 	/**
 	 * A statement dated before the account's last finished reconciliation is
 	 * answered with 409 "out_of_order" unless this is true: set it only after a
-	 * person confirmed the date (Ledger 0.39.0).
+	 * person confirmed the date (Ledger 0.38.1).
 	 */
 	out_of_order?: boolean;
 }
