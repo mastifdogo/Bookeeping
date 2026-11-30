@@ -365,7 +365,10 @@ Decide, and state briefly to the user:
   send the user to its `href`, a page of Ledger. An account has one
   reconciliation in progress, which `start` returns: say so instead of
   failing. `ctx.reconcile.open`, `list` and `get` read its state, so keep
-  only its id. Put the option where statements already are in the
+  only its id. A statement dated before the account's last finished one
+  throws 409 with code `out_of_order` (0.38.0): ask "Are you sure this is
+  the right date?" as Ledger's Reconcile page does, and on yes call `start`
+  again with `out_of_order: true` (0.39.0). Put the option where statements already are in the
   module's UI, not in a tab of its own. In every account list, accounts
   tagged chequing, savings or credit_card come first. Accounts can be
   **sub-accounts** (Ledger 0.15.0): `parent_code` is the parent,

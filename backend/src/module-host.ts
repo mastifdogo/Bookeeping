@@ -461,7 +461,10 @@ function makeContext(app: App, m: LoadedModule) {
 			 * reconciliation already in progress is returned as it is. For a
 			 * vendor's statement use the vendor's own account
 			 * (ctx.entities.account): invoices are positive, payments negative, and
-			 * what isn't ticked stays in the account when it is finished.
+			 * what isn't ticked stays in the account when it is finished. A
+			 * statement dated before the account's last finished one answers 409
+			 * with code "out_of_order"; ask the person "Are you sure this is the
+			 * right date?" and, on yes, call again with out_of_order: true (0.39.0).
 			 */
 			start: async (input: ReconciliationStart, user?: { username: string }) => {
 				const d = await startReconciliation(app, input, actorOf(user));

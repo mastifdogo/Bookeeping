@@ -232,6 +232,13 @@ as ISO strings in responses. Parameters: pass `bigint`, numbers or strings.
     `ctx.reconcile.get(id)` gives one in full, finished ones too.
     `r.reconciliation.entity_role` is `"vendor"`, `r.reading` has
     `matched` / `unmatched`, `r.difference_cents` what is left to explain.
+    A statement dated before the account's last finished reconciliation
+    (Ledger ≥ 0.38.0) makes `start` throw a 409 `HttpError` with `code`
+    `"out_of_order"`: let it reach the page, ask the person "Are you sure
+    this is the right date?" as Ledger's Reconcile page does, and on yes call
+    `start` again with `out_of_order: true` (Ledger ≥ 0.39.0; never set it
+    without asking). Its opening balance then counts only statements dated
+    up to it.
   - `ctx.ledger.moveLine(entryId, lineNumber, accountCode, { reason },
     user)` (Ledger ≥ 0.32.0) moves one line of a posted entry to another
     account of the same currency and returns the entry; the move is logged

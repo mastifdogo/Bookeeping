@@ -5191,4 +5191,9 @@ test("a vendor's statement: reconciled against the vendor's own account, lines m
 	r = await call("GET", `/journal-entries/${late.id}`);
 	assert.equal(r.json().lines[1].account_code, code);
 	assert.equal((await call("GET", `/entities/${hydro.id}`)).json().accounts[0].owed_cents, 3600);
+	// An earlier statement after that one: asked about first (409 out_of_order), started once confirmed.
+	const may = { account_code: code, statement_date: "2026-05-31", statement_balance_cents: 0, lines: [] };
+	await assert.rejects(startReconciliation(app, may, null), (e: unknown) => (e as { status?: number; code?: string }).status === 409 && (e as { code?: string }).code === "out_of_order");
+	const early = await startReconciliation(app, { ...may, out_of_order: true }, null);
+	assert.deepEqual([early.reconciliation.status, early.reconciliation.statement_date], ["open", "2026-05-31"]);
 });

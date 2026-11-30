@@ -479,7 +479,9 @@ accounts payable credited, dated after the statement. Pay it later with
 reconciled one (one skipped, or entered late) can still be reconciled: the
 Reconcile page asks whether that is the right date, and on yes goes ahead.
 Its opening balance counts only the statements dated up to it, and it can
-be undone while it is the one finished last.
+be undone while it is the one finished last. A module that starts reconciliations
+(Auto sort's vendor statements) asks the same question and goes ahead the
+same way.
 
 **Updating from an earlier version** converts the books by itself: every
 line in accounts receivable of an entry tagged with (or posted with) a
