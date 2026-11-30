@@ -862,7 +862,7 @@ tags `unpaid`, `partially_paid` or `paid` on it, so modules don't work
 that out themselves: tag a new bill or invoice `unpaid`, link each payment
 as it is matched, and listen with `ctx.tags.onChange`.
 
-Since Ledger 0.38.0 Ledger keeps bills itself (its **Bills** page), and
+Since Ledger 0.39.0 Ledger keeps bills itself (its **Bills** page), and
 modules use them through `ctx.bills` instead of posting a bill's entry and
 keeping its tags:
 

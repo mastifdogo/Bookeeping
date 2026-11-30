@@ -243,7 +243,7 @@ export async function preReconcile(app: App, id: bigint): Promise<Reconciliation
 }
 
 /** Starts a reconciliation from a statement: the AI reads its closing date and balance, then the matches are ticked. */
-export async function reconcileFromStatement(app: App, input: { account_code: string; document_id: bigint }, account: { name: string; type: string; currency: string; entity_role?: "customer" | "vendor" | null }, userId: number | null): Promise<ReconciliationDetail> {
+export async function reconcileFromStatement(app: App, input: { account_code: string; document_id: bigint; out_of_order?: boolean }, account: { name: string; type: string; currency: string; entity_role?: "customer" | "vendor" | null }, userId: number | null): Promise<ReconciliationDetail> {
 	// Checked before the AI is asked: a statement that belongs to another account isn't read for this one.
 	const doc = await getDocument(app, input.document_id);
 	if (doc.account_code !== null && doc.account_code !== input.account_code) {
@@ -253,7 +253,7 @@ export async function reconcileFromStatement(app: App, input: { account_code: st
 	if (reading.end_date === null || reading.closing_balance_cents === null) {
 		throw new LlmError("the AI couldn't find the statement's closing date and balance; enter them yourself and press Start, then use \"Read statement\" for the lines", 422);
 	}
-	const d = await createReconciliation(app, { account_code: input.account_code, statement_date: reading.end_date, statement_balance_cents: BigInt(reading.closing_balance_cents), document_id: input.document_id }, userId);
+	const d = await createReconciliation(app, { account_code: input.account_code, statement_date: reading.end_date, statement_balance_cents: BigInt(reading.closing_balance_cents), document_id: input.document_id, out_of_order: input.out_of_order }, userId);
 	return apply(app, BigInt(d.reconciliation.id), reading);
 }
 
@@ -304,6 +304,12 @@ export interface ReconciliationStart {
 	lines?: { date: string; description?: string; amount_cents: number }[];
 	opening_balance_cents?: number | null;
 	period_start?: string | null;
+	/**
+	 * A statement dated before the account's last finished reconciliation is
+	 * answered with 409 "out_of_order" unless this is true: set it only after a
+	 * person confirmed the date (Ledger 0.38.1).
+	 */
+	out_of_order?: boolean;
 }
 
 /**
@@ -328,7 +334,7 @@ export async function startReconciliation(app: App, input: ReconciliationStart, 
 	const documentId = o.document_id === undefined || o.document_id === null || o.document_id === "" ? null : /^[1-9]\d{0,17}$/.test(String(o.document_id)) ? BigInt(String(o.document_id)) : bad("document_id must be a document's number");
 	const cents = (x: unknown, what: string): bigint => (typeof x === "bigint" ? x : typeof x === "number" && Number.isSafeInteger(x) ? BigInt(x) : typeof x === "string" && /^-?\d{1,15}$/.test(x) ? BigInt(x) : bad(`${what} must be a whole number of cents`));
 	if (o.lines === undefined && documentId !== null && (o.statement_date === undefined || o.statement_balance_cents === undefined)) {
-		return reconcileFromStatement(app, { account_code: acc!.code, document_id: documentId }, account, userId);
+		return reconcileFromStatement(app, { account_code: acc!.code, document_id: documentId, out_of_order: o.out_of_order === true }, account, userId);
 	}
 	if (!isDate(o.statement_date)) bad("statement_date must be a date (YYYY-MM-DD)");
 	if (o.statement_balance_cents === undefined) bad("statement_balance_cents is required");
@@ -342,7 +348,7 @@ export async function startReconciliation(app: App, input: ReconciliationStart, 
 			lines.push({ date: l.date, description: String(l.description ?? "").replace(/\s+/g, " ").trim().slice(0, 300), amount_cents: l.amount_cents });
 		});
 	}
-	const d = await createReconciliation(app, { account_code: acc!.code, statement_date: o.statement_date!, statement_balance_cents: closing, document_id: documentId }, userId);
+	const d = await createReconciliation(app, { account_code: acc!.code, statement_date: o.statement_date!, statement_balance_cents: closing, document_id: documentId, out_of_order: o.out_of_order === true }, userId);
 	if (o.lines === undefined) return documentId === null ? d : preReconcile(app, BigInt(d.reconciliation.id)).catch(() => d);
 	const opening = o.opening_balance_cents === undefined || o.opening_balance_cents === null ? null : Number(cents(o.opening_balance_cents, "opening_balance_cents"));
 	return apply(app, BigInt(d.reconciliation.id), {

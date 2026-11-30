@@ -421,10 +421,12 @@ owes you, or what you owe a vendor, is that account's balance: the
 lists every invoice, bill and payment behind it. Accounts receivable and
 payable show the total of all of them.
 
-On the **Accounts** page sub-accounts are folded into their parent, so a
-long list of customers or vendors doesn't fill the chart: ▸ next to a
-parent (or **Expand all**) shows them, and the parent's line gives the
-total with them. Each browser remembers what was expanded.
+On the **Accounts** page sub-accounts are hidden, so a long list of
+customers or vendors doesn't fill the chart: the parent's line gives the
+total with them, and **Show sub-accounts** lists them (indented under
+their parent when sorted by code). The toolbar also filters by text and
+by type and sorts by any column (or click a heading). Each browser
+remembers the toggle, the type and the order.
 
 You don't pick these accounts yourself. Post an entry with a customer or
 vendor and a line to accounts receivable or payable, and that line goes to
@@ -483,6 +485,14 @@ the same step, enters a bill (on the Bills page) for the statement balance
 from the card issuer (a vendor): the card is debited and the vendor's own account under
 accounts payable credited, dated after the statement. Pay it later with
 **Pay bill**; the payment is ticked on the next statement.
+
+**A statement out of order.** A statement dated before the account's last
+reconciled one (one skipped, or entered late) can still be reconciled: the
+Reconcile page asks whether that is the right date, and on yes goes ahead.
+Its opening balance counts only the statements dated up to it, and it can
+be undone while it is the one finished last. A module that starts reconciliations
+(Auto sort's vendor statements) asks the same question and goes ahead the
+same way.
 
 **Updating from an earlier version** converts the books by itself: every
 line in accounts receivable of an entry tagged with (or posted with) a

@@ -350,6 +350,17 @@ Decide, and state briefly to the user:
   without setting them back, and show the module's own status from
   `ctx.ledger.payments(entryId)` so it can't disagree. Set `paid` yourself
   only where there is no payment entry to link (a person marks it paid).
+  Since Ledger 0.39.0 Ledger keeps bills itself (its Bills page): a module
+  that handles vendors' bills enters them with `ctx.bills.create({
+  entity_id, bill_date, lines: [{ account_code, amount_cents, memo? }],
+  number?, due_date?, document_id? }, req.user)` instead of posting the
+  entry and tagging it, pays them with `ctx.bills.pay(id, { account_code,
+  entry_date, amount_cents } | { entry_id, amount_cents? }, req.user)`
+  (parts allowed), and changes or voids them with `ctx.bills.update` /
+  `ctx.bills.void`; read `status`, `paid_cents` and `left_cents` from the
+  bill, follow `ctx.bills.onChange`, and keep only the module's own extra
+  data in its tables, keyed by the bill's `id`. On an older Ledger
+  (`ctx.bills` undefined) fall back to posting and linking payments.
   When the bank or card side of an entry isn't known yet, don't make a
   clearing account: post that side to the tagged accounts payable or
   receivable as a stand-in, and when the bank or card transaction turns
@@ -365,7 +376,10 @@ Decide, and state briefly to the user:
   send the user to its `href`, a page of Ledger. An account has one
   reconciliation in progress, which `start` returns: say so instead of
   failing. `ctx.reconcile.open`, `list` and `get` read its state, so keep
-  only its id. Put the option where statements already are in the
+  only its id. A statement dated before the account's last finished one
+  throws 409 with code `out_of_order` (0.38.0): ask "Are you sure this is
+  the right date?" as Ledger's Reconcile page does, and on yes call `start`
+  again with `out_of_order: true` (0.38.1). Put the option where statements already are in the
   module's UI, not in a tab of its own. In every account list, accounts
   tagged chequing, savings or credit_card come first. Accounts can be
   **sub-accounts** (Ledger 0.15.0): `parent_code` is the parent,

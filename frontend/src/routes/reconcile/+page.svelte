@@ -4,7 +4,7 @@
 	import AccountSelect from '#lib/components/AccountSelect.svelte';
 	import ErrorNotice from '#lib/components/ErrorNotice.svelte';
 	import StatementPicker from '#lib/components/StatementPicker.svelte';
-	import { api, today, unwrap, type Account, type Reconciliation } from '#lib/api/client.ts';
+	import { api, today, unwrap, withOutOfOrderCheck, type Account, type Reconciliation } from '#lib/api/client.ts';
 	import { naturalBalance, parseSignedAmount } from '#lib/money.ts';
 	import type { PageProps } from './$types';
 
@@ -99,8 +99,11 @@
 		}
 		busy = reading = true;
 		try {
-			const d = unwrap(await api().POST('/reconciliations/from-statement', { body: { account_code: accountCode, document_id: statementId } }));
-			await goto(`/reconcile/${d.reconciliation.id}`);
+			const doc = statementId;
+			const d = await withOutOfOrderCheck(async (out_of_order) =>
+				unwrap(await api().POST('/reconciliations/from-statement', { body: { account_code: accountCode, document_id: doc, ...(out_of_order ? { out_of_order } : {}) } }))
+			);
+			if (d) await goto(`/reconcile/${d.reconciliation.id}`);
 		} catch (err) {
 			error = err;
 		} finally {
@@ -122,10 +125,14 @@
 		}
 		busy = true;
 		try {
-			const d = unwrap(
-				await api().POST('/reconciliations', { body: { account_code: accountCode, statement_date: statementDate, statement_balance_cents: cents, document_id: statementId } })
+			const d = await withOutOfOrderCheck(async (out_of_order) =>
+				unwrap(
+					await api().POST('/reconciliations', {
+						body: { account_code: accountCode, statement_date: statementDate, statement_balance_cents: cents, document_id: statementId, ...(out_of_order ? { out_of_order } : {}) }
+					})
+				)
 			);
-			await goto(`/reconcile/${d.reconciliation.id}`);
+			if (d) await goto(`/reconcile/${d.reconciliation.id}`);
 		} catch (err) {
 			error = err;
 		} finally {

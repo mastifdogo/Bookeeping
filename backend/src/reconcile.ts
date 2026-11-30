@@ -10,7 +10,7 @@ import { billCreated, insertBill } from "./bills.ts";
 import { MAX_CENTS } from "./money.ts";
 import { trimSpace } from "./text.ts";
 import { queryRow, queryRows, withTx, type Queryable } from "./db.ts";
-import { ConflictError, NotFoundError, ValidationError } from "./errors.ts";
+import { ConflictError, HttpError, NotFoundError, ValidationError } from "./errors.ts";
 import { checkLinesPostable, insertJournalEntry, jsonFieldNames, lockAccounts, validateEntry } from "./ledger.ts";
 import { tagsOfEntries, type EntryTag } from "./tags.ts";
 import type { AccountType, Currency, JournalEntryCreate } from "./types.ts";
@@ -168,15 +168,26 @@ async function loadRow(db: Queryable, id: bigint, lock = false): Promise<Row> {
 	return r;
 }
 
-/** The latest finished statement date for the account, if any. */
-async function lastFinished(db: Queryable, accountId: bigint, exceptId: bigint | null): Promise<{ id: bigint; statement_date: string } | undefined> {
+/** The latest finished statement date for the account (on or before onOrBefore, when given), if any. */
+async function lastFinished(db: Queryable, accountId: bigint, exceptId: bigint | null, onOrBefore: string | null = null): Promise<{ id: bigint; statement_date: string } | undefined> {
 	return queryRow(
 		db,
 		`SELECT id, statement_date FROM reconciliations
-		  WHERE account_id = $1 AND status = 'finished' AND ($2::bigint IS NULL OR id <> $2)
+		  WHERE account_id = $1 AND status = 'finished' AND ($2::bigint IS NULL OR id <> $2) AND ($3::date IS NULL OR statement_date <= $3)
 		  ORDER BY statement_date DESC, id DESC LIMIT 1`,
-		[accountId, exceptId],
+		[accountId, exceptId, onOrBefore],
 	);
+}
+
+/**
+ * A statement dated before the account's last finished one is reconciled
+ * only when the person confirmed the date (outOfOrder); otherwise a 409 with
+ * the code "out_of_order", so the page can ask "are you sure?" and send it again.
+ */
+function checkOrder(last: { statement_date: string } | undefined, date: string, outOfOrder: boolean | undefined): void {
+	if (last && date < last.statement_date && !outOfOrder) {
+		throw new HttpError(409, `the statement date ${date} is before the last reconciled statement (${last.statement_date})`, "out_of_order");
+	}
 }
 
 export async function getReconciliation(app: App, id: bigint, db: Queryable = app.db): Promise<ReconciliationDetail> {
@@ -188,8 +199,8 @@ export async function getReconciliation(app: App, id: bigint, db: Queryable = ap
 		   FROM reconciliation_lines l
 		   JOIN reconciliations r ON r.id = l.reconciliation_id
 		   JOIN transactions t ON t.id = l.transaction_id
-		  WHERE r.account_id = $1 AND r.status = 'finished' AND r.id <> $2`,
-		[r.account_id, id],
+		  WHERE r.account_id = $1 AND r.status = 'finished' AND r.id <> $2 AND r.statement_date <= $3`,
+		[r.account_id, id, r.statement_date],
 	);
 	// Lines on or before the statement date not cleared on another statement,
 	// plus any cleared on this one.
@@ -255,7 +266,7 @@ export async function getReconciliation(app: App, id: bigint, db: Queryable = ap
 
 export async function createReconciliation(
 	app: App,
-	input: { account_code: string; statement_date: string; statement_balance_cents: bigint | undefined; document_id?: bigint | null },
+	input: { account_code: string; statement_date: string; statement_balance_cents: bigint | undefined; document_id?: bigint | null; out_of_order?: boolean },
 	userId: number | null,
 ): Promise<ReconciliationDetail> {
 	const v = new ValidationError();
@@ -271,11 +282,7 @@ export async function createReconciliation(
 		}
 		const open = await queryRow(tx, `SELECT 1 FROM reconciliations WHERE account_id = $1 AND status = 'open'`, [acc!.id]);
 		if (open) throw new ConflictError("this account already has a reconciliation in progress; finish or delete it first");
-		const last = await lastFinished(tx, acc!.id, null);
-		if (last && input.statement_date < last.statement_date) {
-			v.add("statement_date", `must not be before the last reconciled statement (${last.statement_date})`);
-			v.throwIfAny();
-		}
+		checkOrder(await lastFinished(tx, acc!.id, null), input.statement_date, input.out_of_order);
 		await checkDocument(tx, input.document_id, acc!.id);
 		const row = await queryRow<{ id: bigint }>(
 			tx,
@@ -292,13 +299,12 @@ async function openForUpdate(tx: Queryable, id: bigint): Promise<Row> {
 	return r;
 }
 
-export async function updateReconciliation(app: App, id: bigint, input: { statement_date?: string; statement_balance_cents?: bigint; document_id?: bigint | null }): Promise<ReconciliationDetail> {
+export async function updateReconciliation(app: App, id: bigint, input: { statement_date?: string; statement_balance_cents?: bigint; document_id?: bigint | null; out_of_order?: boolean }): Promise<ReconciliationDetail> {
 	return withTx(app.db, {}, async (tx) => {
 		const r = await openForUpdate(tx, id);
 		if (input.statement_date !== undefined) {
-			const last = await lastFinished(tx, r.account_id, id);
+			if (input.statement_date !== r.statement_date) checkOrder(await lastFinished(tx, r.account_id, id), input.statement_date, input.out_of_order);
 			const v = new ValidationError();
-			if (last && input.statement_date < last.statement_date) v.add("statement_date", `must not be before the last reconciled statement (${last.statement_date})`);
 			const later = await queryRow<{ n: bigint }>(
 				tx,
 				`SELECT count(*) AS n FROM reconciliation_lines l JOIN transactions t ON t.id = l.transaction_id
@@ -486,7 +492,7 @@ async function postBill(tx: Queryable, r: Row, b: ReconciliationBill, userId: nu
 
 async function postDifference(tx: Queryable, r: Row, d: ReconciliationDetail, clearingCode: string, userId: number | null): Promise<void> {
 	const s = sign(r.account_type);
-	const last = await lastFinished(tx, r.account_id, r.id);
+	const last = await lastFinished(tx, r.account_id, r.id, r.statement_date);
 	const dateOf = (iso: string) => (/^\d{4}-\d{2}-\d{2}$/.test(iso) && iso <= r.statement_date && (!last || iso >= last.statement_date) ? iso : r.statement_date);
 	const missing = d.reading ? d.reading.unmatched.map((i) => d.reading!.lines[i]).filter((l): l is StatementLine => !!l && Number.isSafeInteger(l.amount_cents) && l.amount_cents !== 0) : [];
 	const missingTotal = missing.reduce((t, l) => t + BigInt(l.amount_cents), 0n);
@@ -520,14 +526,22 @@ async function postDifference(tx: Queryable, r: Row, d: ReconciliationDetail, cl
 	}
 }
 
-/** Reopens the account's most recent finished reconciliation for changes. */
+/**
+ * Reopens a finished reconciliation for changes: the account's latest
+ * statement, or the one finished last (a statement reconciled out of order).
+ */
 export async function undoReconciliation(app: App, id: bigint, userId: number | null = null): Promise<ReconciliationDetail> {
 	const done = await withTx(app.db, {}, async (tx) => {
 		const r = await loadRow(tx, id, true);
 		if (r.status !== "finished") throw new ConflictError("this reconciliation is not finished");
 		await tx.query(`SELECT id FROM accounts WHERE id = $1 FOR UPDATE`, [r.account_id]);
 		const last = await lastFinished(tx, r.account_id, null);
-		if (!last || last.id !== r.id) throw new ConflictError("only the most recent reconciliation of an account can be undone");
+		const latest = await queryRow<{ id: bigint }>(
+			tx,
+			`SELECT id FROM reconciliations WHERE account_id = $1 AND status = 'finished' ORDER BY finished_at DESC NULLS LAST, id DESC LIMIT 1`,
+			[r.account_id],
+		);
+		if ((!last || last.id !== r.id) && latest?.id !== r.id) throw new ConflictError("only the most recent reconciliation of an account (or the one finished last) can be undone");
 		const open = await queryRow(tx, `SELECT 1 FROM reconciliations WHERE account_id = $1 AND status = 'open'`, [r.account_id]);
 		if (open) throw new ConflictError("this account has a reconciliation in progress; finish or delete it first");
 		await tx.query(`UPDATE reconciliations SET status = 'open', finished_at = NULL, finished_by = NULL WHERE id = $1`, [id]);

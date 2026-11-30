@@ -3,7 +3,7 @@
 	import Amount from '#lib/components/Amount.svelte';
 	import ErrorNotice from '#lib/components/ErrorNotice.svelte';
 	import StatementPicker from '#lib/components/StatementPicker.svelte';
-	import { api, today, unwrap, type ReconciliationDetail } from '#lib/api/client.ts';
+	import { api, today, unwrap, withOutOfOrderCheck, type ReconciliationDetail } from '#lib/api/client.ts';
 	import { centsToInput, formatCents, parseAmount, parseSignedAmount } from '#lib/money.ts';
 	import { tagLabel, tagKey } from '#lib/tags.ts';
 	import type { PageProps } from './$types';
@@ -65,10 +65,12 @@
 			return;
 		}
 		run(async () => {
-			const r = unwrap(
-				await api().PATCH('/reconciliations/{reconciliationId}', { ...path(), body: { statement_date: editDate, statement_balance_cents: cents } })
+			const r = await withOutOfOrderCheck(async (out_of_order) =>
+				unwrap(
+					await api().PATCH('/reconciliations/{reconciliationId}', { ...path(), body: { statement_date: editDate, statement_balance_cents: cents, ...(out_of_order ? { out_of_order } : {}) } })
+				)
 			);
-			editing = false;
+			if (r) editing = false;
 			return r;
 		});
 	}
@@ -209,7 +211,14 @@
 	);
 	const useStatementFigures = () =>
 		run(async () =>
-			unwrap(await api().PATCH('/reconciliations/{reconciliationId}', { ...path(), body: { statement_date: differs!.date, statement_balance_cents: differs!.cents } }))
+			withOutOfOrderCheck(async (out_of_order) =>
+				unwrap(
+					await api().PATCH('/reconciliations/{reconciliationId}', {
+						...path(),
+						body: { statement_date: differs!.date, statement_balance_cents: differs!.cents, ...(out_of_order ? { out_of_order } : {}) }
+					})
+				)
+			)
 		);
 
 	// The divider between the statement and the lines: drag it, or use the arrow keys.

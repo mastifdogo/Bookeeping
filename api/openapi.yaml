@@ -1034,8 +1034,9 @@ paths:
       operationId: createReconciliation
       summary: Start reconciling an account against a statement
       description: |
-        One reconciliation per account can be in progress. The statement date
-        can't be before the account's last finished reconciliation. The
+        One reconciliation per account can be in progress. A statement date
+        before the account's last finished reconciliation is refused (409,
+        code out_of_order) unless out_of_order is true. The
         balance is in the account's natural sign (what the statement shows:
         money in the bank, or the amount owed on a card).
       requestBody:
@@ -1051,6 +1052,7 @@ paths:
                 statement_date: { type: string, format: date }
                 statement_balance_cents: { $ref: '#/components/schemas/SignedCents' }
                 document_id: { type: integer, nullable: true, description: The statement (a document) to show beside the lines }
+                out_of_order: { type: boolean, description: "The date is right even though it is before the account's last finished reconciliation" }
       responses:
         '201':
           description: Started
@@ -1093,6 +1095,7 @@ paths:
                 statement_date: { type: string, format: date }
                 statement_balance_cents: { $ref: '#/components/schemas/SignedCents' }
                 document_id: { type: integer, nullable: true, description: 'Attach a statement, or null to take it off; what the AI read from another one is dropped' }
+                out_of_order: { type: boolean, description: "A new statement_date is right even though it is before the account's last finished reconciliation" }
       responses:
         '200':
           description: Updated
@@ -1166,6 +1169,7 @@ paths:
               properties:
                 account_code: { $ref: '#/components/schemas/AccountCode' }
                 document_id: { type: integer }
+                out_of_order: { type: boolean, description: "The date read is right even though it is before the account's last finished reconciliation" }
       responses:
         '201':
           description: Started
@@ -1262,7 +1266,7 @@ paths:
     post:
       tags: [Reconciliation]
       operationId: undoReconciliation
-      summary: Reopen the account's most recent finished reconciliation
+      summary: Reopen the account's most recent finished reconciliation (by statement date, or the one finished last)
       parameters:
         - { $ref: '#/components/parameters/ReconciliationId' }
       responses:
@@ -3887,6 +3891,7 @@ components:
                 - too_many_requests
                 - root_not_intact
                 - password_change_required
+                - out_of_order
                 - internal_error
             message: { type: string }
             details:
