@@ -1102,6 +1102,64 @@ test("reconciliation", async (t) => {
 	expectStatus(await call("POST", "/reconciliations", { account_code: "1000" }), 422);
 });
 
+test("closing an account moves its lines to another account, keeps reconciled ones with a closing entry, and deactivates it", async (t) => {
+	const ta = await setupTestApp(t);
+	if (!ta) return;
+	const { call } = ta;
+	await createAccount(ta, "1000", "Chequing", "asset", "CAD");
+	await createAccount(ta, "1010", "Old savings", "asset", "CAD");
+	await createAccount(ta, "1020", "US account", "asset", "USD");
+	await createAccount(ta, "3000", "Equity", "equity", "CAD");
+	await createAccount(ta, "6100", "Gas", "expense", "CAD");
+	await createAccount(ta, "6110", "Fuel", "expense", "CAD");
+	const post = async (date: string, ...lines: Line[]) => expectStatus(await call("POST", "/journal-entries", entry(date, "x", ...lines)), 201);
+	await post("2026-09-01", dr("1010", 50000), cr("3000", 50000));
+	await post("2026-09-05", dr("6100", 4000), cr("1010", 4000));
+	await post("2026-10-05", dr("6100", 3000), cr("1010", 3000));
+
+	// Merging Gas into Fuel: every line moves, nothing is posted, Gas is inactive.
+	let p = (await call("GET", "/accounts/6100/close")).json();
+	assert.deepEqual([p.line_count, p.ticked_count, p.balance_cents, p.targets[0].code], [2, 0, 7000, "6110"]);
+	assert.ok(!p.targets.some((x: any) => x.code === "1020" || x.code === "6100"));
+	let r = await call("POST", "/accounts/6100/close", { to_account_code: "6110" });
+	expectStatus(r, 200);
+	assert.deepEqual([r.json().moved, r.json().kept, r.json().closing_entry_id], [2, 0, null]);
+	assert.deepEqual([(await call("GET", "/accounts/6100")).json().balance_cents, (await call("GET", "/accounts/6100")).json().is_active], [0, false]);
+	assert.equal((await call("GET", "/accounts/6110")).json().balance_cents, 7000);
+	expectStatus(await call("POST", "/accounts/6100/close", { to_account_code: "6110" }), 409);
+
+	// A bank account reconciled to September: the September lines stay, a closing entry moves their balance; October's lines move.
+	r = await call("POST", "/reconciliations", { account_code: "1010", statement_date: "2026-09-30", statement_balance_cents: 46000 });
+	const rec = r.json();
+	await call("POST", `/reconciliations/${rec.reconciliation.id}/cleared`, { clear: rec.lines.map((l: any) => l.transaction_id) });
+	// Not while it is in progress, not to another currency, not to an inactive account.
+	expectStatus(await call("POST", "/accounts/1010/close", { to_account_code: "1000" }), 409);
+	expectStatus(await call("POST", `/reconciliations/${rec.reconciliation.id}/finish`), 200);
+	expectStatus(await call("POST", "/accounts/1010/close", { to_account_code: "1020" }), 422);
+	expectStatus(await call("POST", "/accounts/1010/close", { to_account_code: "6100" }), 422);
+	expectStatus(await call("POST", "/accounts/1010/close", { to_account_code: "1000", bogus: 1 }), 400);
+	p = (await call("GET", "/accounts/1010/close")).json();
+	assert.deepEqual([p.line_count, p.ticked_count, p.balance_cents, p.ticked_balance_cents], [3, 2, 43000, 46000]);
+	r = await call("POST", "/accounts/1010/close", { to_account_code: "1000", entry_date: "2026-11-01" });
+	expectStatus(r, 200);
+	const done = r.json();
+	assert.deepEqual([done.moved, done.kept], [1, 2]);
+	const closing = (await call("GET", `/journal-entries/${done.closing_entry_id}`)).json();
+	assert.deepEqual(closing.lines.map((l: any) => [l.account_code, l.debit_cents, l.credit_cents]), [["1010", 0, 46000], ["1000", 46000, 0]]);
+	assert.equal(closing.entry_date, "2026-11-01");
+	assert.equal((await call("GET", "/accounts/1010")).json().balance_cents, 0);
+	assert.equal((await call("GET", "/accounts/1000")).json().balance_cents, 43000);
+	// The reconciliation still holds.
+	assert.equal((await call("GET", `/reconciliations/${rec.reconciliation.id}`)).json().difference_cents, 0);
+
+	// Only deactivating: the lines stay.
+	await post("2026-10-06", dr("6110", 100), cr("1000", 100));
+	r = await call("POST", "/accounts/6110/close", {});
+	expectStatus(r, 200);
+	assert.equal(r.json().moved, 0);
+	assert.equal((await call("GET", "/accounts/6110")).json().balance_cents, 7100);
+});
+
 test("bills: created, paid in parts, changed while unpaid, voided only when nothing is paid", async (t) => {
 	const ta = await setupTestApp(t);
 	if (!ta) return;

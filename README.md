@@ -605,6 +605,19 @@ recorded. The old code is then free for another account. CSV files exported
 earlier still carry the old code: change it there before importing them
 again.
 
+### Closing an account
+
+**Deactivate** on an account's page closes it: it asks which account its
+transactions go to (active accounts of the same currency, the same type
+first). Every line posted to it moves there, as if it had been posted there,
+and each move is logged on the line. Lines ticked on a reconciliation stay
+(the reconciliation must stay true); one closing entry, on the date you
+choose, moves what they add up to, so the closed account ends at zero. Or
+keep the transactions where they are and only deactivate it. Not while a
+reconciliation of the account is in progress; a customer's or vendor's own
+account can only be deactivated. **Reactivate** brings it back for new
+entries (moved lines stay where they went).
+
 ### Documents
 
 **Documents** (sidebar) keeps every file behind the books, of any type:

@@ -278,6 +278,35 @@ export interface paths {
         patch: operations["rootUpdateAccount"];
         trace?: never;
     };
+    "/accounts/{accountCode}/close": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                accountCode: components["parameters"]["AccountCode"];
+            };
+            cookie?: never;
+        };
+        /** What closing the account would move, and where its lines can go */
+        get: operations["closeAccountPreview"];
+        put?: never;
+        /**
+         * Close an account (move its lines to another account, then deactivate it)
+         * @description With to_account_code, every line posted to the account moves to that
+         *     account (logged on each line as a move). Lines ticked on a
+         *     reconciliation keep their account, and one closing entry (on
+         *     entry_date, today by default) moves what they add up to, so the
+         *     account ends at zero. Without it the account is only deactivated.
+         *     All of it together or none. Refused while a reconciliation of the
+         *     account is in progress, and for a customer's or vendor's own account.
+         */
+        post: operations["closeAccount"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/accounts/{accountCode}/ledger": {
         parameters: {
             query?: never;
@@ -4591,6 +4620,92 @@ export interface operations {
             };
             403: components["responses"]["Error"];
             404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    closeAccountPreview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                accountCode: components["parameters"]["AccountCode"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        code: string;
+                        name: string;
+                        currency: string;
+                        is_active: boolean;
+                        line_count: number;
+                        /** @description Lines ticked on a reconciliation; they stay and a closing entry moves their balance */
+                        ticked_count: number;
+                        balance_cents: components["schemas"]["SignedCents"];
+                        ticked_balance_cents: components["schemas"]["SignedCents"];
+                        active_children: string[];
+                        /** @description A customer's or vendor's own account: it can only be deactivated */
+                        entity_account: boolean;
+                        open_reconciliation_id: number | null;
+                        /** @description Active accounts of the same currency its lines can move to (same type first) */
+                        targets: {
+                            code: string;
+                            name: string;
+                            type: string;
+                        }[];
+                    };
+                };
+            };
+            404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    closeAccount: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                accountCode: components["parameters"]["AccountCode"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    to_account_code?: string | null;
+                    /** Format: date */
+                    entry_date?: string;
+                    /** @description Logged with each move */
+                    reason?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Closed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        code: string;
+                        to_account_code: string | null;
+                        moved: number;
+                        /** @description Reconciled lines that stayed */
+                        kept: number;
+                        closing_entry_id: number | null;
+                    };
+                };
+            };
             409: components["responses"]["Error"];
             422: components["responses"]["Error"];
             default: components["responses"]["Error"];

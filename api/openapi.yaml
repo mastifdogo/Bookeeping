@@ -472,6 +472,86 @@ paths:
         '422': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }
 
+  /accounts/{accountCode}/close:
+    parameters:
+      - { $ref: '#/components/parameters/AccountCode' }
+    get:
+      tags: [Accounts]
+      operationId: closeAccountPreview
+      summary: What closing the account would move, and where its lines can go
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, name, currency, is_active, line_count, ticked_count, balance_cents, ticked_balance_cents, active_children, entity_account, open_reconciliation_id, targets]
+                properties:
+                  code: { type: string }
+                  name: { type: string }
+                  currency: { type: string }
+                  is_active: { type: boolean }
+                  line_count: { type: integer }
+                  ticked_count: { type: integer, description: Lines ticked on a reconciliation; they stay and a closing entry moves their balance }
+                  balance_cents: { $ref: '#/components/schemas/SignedCents' }
+                  ticked_balance_cents: { $ref: '#/components/schemas/SignedCents' }
+                  active_children: { type: array, items: { type: string } }
+                  entity_account: { type: boolean, description: "A customer's or vendor's own account: it can only be deactivated" }
+                  open_reconciliation_id: { type: integer, nullable: true }
+                  targets:
+                    type: array
+                    description: Active accounts of the same currency its lines can move to (same type first)
+                    items:
+                      type: object
+                      required: [code, name, type]
+                      properties:
+                        code: { type: string }
+                        name: { type: string }
+                        type: { type: string }
+        '404': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Accounts]
+      operationId: closeAccount
+      summary: Close an account (move its lines to another account, then deactivate it)
+      description: |
+        With to_account_code, every line posted to the account moves to that
+        account (logged on each line as a move). Lines ticked on a
+        reconciliation keep their account, and one closing entry (on
+        entry_date, today by default) moves what they add up to, so the
+        account ends at zero. Without it the account is only deactivated.
+        All of it together or none. Refused while a reconciliation of the
+        account is in progress, and for a customer's or vendor's own account.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                to_account_code: { type: string, nullable: true }
+                entry_date: { type: string, format: date }
+                reason: { type: string, maxLength: 300, description: Logged with each move }
+      responses:
+        '200':
+          description: Closed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, to_account_code, moved, kept, closing_entry_id]
+                properties:
+                  code: { type: string }
+                  to_account_code: { type: string, nullable: true }
+                  moved: { type: integer }
+                  kept: { type: integer, description: Reconciled lines that stayed }
+                  closing_entry_id: { type: integer, nullable: true }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+
   /accounts/{accountCode}/ledger:
     parameters:
       - $ref: '#/components/parameters/AccountCode'

@@ -4,7 +4,7 @@
 	import Amount from '#lib/components/Amount.svelte';
 	import { openRow } from '#lib/rows.ts';
 	import ErrorNotice from '#lib/components/ErrorNotice.svelte';
-	import { ACCOUNT_KINDS, ACCOUNT_TYPES, CURRENCIES, api, kindLabel, unwrap, type Account, type AccountKind, type AccountType, type Currency } from '#lib/api/client.ts';
+	import { ACCOUNT_KINDS, ACCOUNT_TYPES, CURRENCIES, api, kindLabel, today, unwrap, type Account, type AccountKind, type AccountType, type Currency } from '#lib/api/client.ts';
 	import { tagLabel, tagKey } from '#lib/tags.ts';
 	import { naturalBalance } from '#lib/money.ts';
 	import type { PageProps } from './$types';
@@ -118,6 +118,57 @@
 			busy = false;
 		}
 	}
+	// --- Closing: Deactivate asks where the account's transactions go. -----------
+	type ClosePreview = Awaited<ReturnType<typeof loadClose>>;
+	const loadClose = async () => unwrap(await api().GET('/accounts/{accountCode}/close', { params: { path: { accountCode: account.code } } }));
+	let closing = $state<ClosePreview | null>(null);
+	let closeMove = $state(true);
+	let closeTo = $state('');
+	let closeDate = $state(today());
+	let closeNotice = $state('');
+	async function startClose() {
+		busy = true;
+		error = null;
+		closeNotice = '';
+		try {
+			const p = await loadClose();
+			closing = p;
+			closeMove = p.line_count > 0 && !p.entity_account;
+			closeTo = p.targets.find((t) => t.type === account.type)?.code ?? '';
+			closeDate = today();
+		} catch (err) {
+			error = err;
+		} finally {
+			busy = false;
+		}
+	}
+	async function close(e: SubmitEvent) {
+		e.preventDefault();
+		if (!closing) return;
+		const move = closeMove && closing.line_count > 0;
+		busy = true;
+		error = null;
+		try {
+			const r = unwrap(
+				await api().POST('/accounts/{accountCode}/close', {
+					params: { path: { accountCode: account.code } },
+					body: move ? { to_account_code: closeTo, ...(closing.ticked_count > 0 ? { entry_date: closeDate } : {}) } : {}
+				})
+			);
+			closing = null;
+			closeNotice = move
+				? `Closed. ${r.moved} transaction${r.moved === 1 ? '' : 's'} moved to ${r.to_account_code}` +
+					(r.kept > 0 ? `; ${r.kept} reconciled one${r.kept === 1 ? '' : 's'} stayed, and entry #${r.closing_entry_id ?? ''} moved their balance.` : '.')
+				: 'Deactivated. Its transactions stay here.';
+			await invalidateAll();
+		} catch (err) {
+			error = err;
+		} finally {
+			busy = false;
+		}
+	}
+	let closeTarget = $derived(closing?.targets.find((t) => t.code === closeTo));
+
 	const moduleName = (id: string) => page.data.modules?.find((m: { id: string }) => m.id === id)?.label ?? id;
 </script>
 
@@ -134,10 +185,71 @@
 	<span class="spacer"></span>
 	<a class="button" href="/reconcile?account={encodeURIComponent(account.code)}">Reconcile</a>
 	<button onclick={startEdit} disabled={busy}>Edit</button>
-	<button onclick={() => update({ is_active: !account.is_active })} disabled={busy}>
-		{account.is_active ? 'Deactivate' : 'Reactivate'}
-	</button>
+	{#if account.is_active}
+		<button onclick={startClose} disabled={busy || closing !== null} title="Close the account: move its transactions to another account, then deactivate it">Deactivate</button>
+	{:else}
+		<button onclick={() => update({ is_active: true })} disabled={busy}>Reactivate</button>
+	{/if}
 </div>
+{#if closeNotice}<div class="notice ok">{closeNotice}</div>{/if}
+{#if closing}
+	<form class="card close" onsubmit={close}>
+		<h2>Close {closing.code} {closing.name}</h2>
+		<ErrorNotice {error} />
+		{#if closing.line_count === 0}
+			<p class="small">Nothing is posted to it. It is deactivated: it stays in past reports but isn't offered for new entries.</p>
+		{:else}
+			<p class="small">
+				{closing.line_count} transaction{closing.line_count === 1 ? '' : 's'} posted to it, a balance of
+				<Amount cents={naturalBalance(account.type, closing.balance_cents)} currency={closing.currency} />.
+			</p>
+			{#if closing.entity_account}
+				<p class="small muted">This is a customer's or vendor's own account: its transactions belong to them, so they stay here.</p>
+			{:else}
+				<label class="inline choice">
+					<input type="radio" name="how" checked={closeMove} onchange={() => (closeMove = true)} disabled={closing.open_reconciliation_id !== null} />
+					Move them to
+					<select bind:value={closeTo} disabled={!closeMove} aria-label="Move them to" required={closeMove}>
+						<option value="" disabled>Choose an account…</option>
+						{#each closing.targets as t (t.code)}<option value={t.code}>{t.code} {t.name}{t.type !== account.type ? ` (${t.type})` : ''}</option>{/each}
+					</select>
+				</label>
+				{#if closeMove}
+					<p class="small muted indent">
+						Each transaction changes account, as if it had been posted there; the move is logged on it.
+						{#if closeTarget && closeTarget.type !== account.type}<strong>{closeTarget.code} is {closeTarget.type === 'asset' || closeTarget.type === 'expense' ? 'an' : 'a'} {closeTarget.type} account, not {account.type === 'asset' || account.type === 'expense' ? 'an' : 'a'} {account.type}: reports will show these amounts there.</strong>{/if}
+					</p>
+					{#if closing.ticked_count > 0}
+						<p class="small indent">
+							{closing.ticked_count} of them {closing.ticked_count === 1 ? 'is' : 'are'} ticked on a reconciliation and stay{closing.ticked_count === 1 ? 's' : ''} here, so the
+							reconciliation stays true. One closing entry moves what they add up to,
+							<Amount cents={naturalBalance(account.type, closing.ticked_balance_cents)} currency={closing.currency} />, so {closing.code} ends at zero.
+							<label class="inline">on <input type="date" bind:value={closeDate} required /></label>
+						</p>
+					{/if}
+				{/if}
+				{#if closing.open_reconciliation_id !== null}
+					<p class="small notice warn">
+						A reconciliation of this account is in progress: <a href="/reconcile/{closing.open_reconciliation_id}">finish or discard it</a> before moving its transactions.
+					</p>
+				{/if}
+				<label class="inline choice">
+					<input type="radio" name="how" checked={!closeMove} onchange={() => (closeMove = false)} />
+					Keep them here, only deactivate it
+				</label>
+			{/if}
+		{/if}
+		{#if closing.active_children.length > 0}
+			<p class="small muted">Its sub-accounts ({closing.active_children.join(', ')}) stay active; close them on their own pages.</p>
+		{/if}
+		<p style="margin-bottom:0">
+			<button class="primary" disabled={busy || (closeMove && closing.line_count > 0 && !closing.entity_account && (!closeTo || closing.open_reconciliation_id !== null))}>
+				{closeMove && closing.line_count > 0 && !closing.entity_account ? 'Move and close' : 'Deactivate'}
+			</button>
+			<button type="button" onclick={() => (closing = null)}>Cancel</button>
+		</p>
+	</form>
+{/if}
 {#if account.description && !editing}<p class="muted">{account.description}</p>{/if}
 {#if account.kind === 'clearing'}
 	<p class="small clearing" class:off={account.balance_cents !== 0}>
@@ -177,7 +289,7 @@
 	</p>
 {/if}
 
-<ErrorNotice {error} />
+{#if !closing}<ErrorNotice {error} />{/if}
 
 {#if editing}
 	<form
@@ -275,6 +387,24 @@
 </div>
 
 <style>
+	.close h2 {
+		margin: 0 0 0.5rem;
+		font-size: 1.05rem;
+	}
+	.close .choice {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.5rem;
+		margin: 0.4rem 0;
+	}
+	.close .choice select {
+		width: auto;
+		max-width: 100%;
+	}
+	.close .indent {
+		margin-left: 1.6rem;
+	}
 	.root-tools {
 		border-color: var(--danger);
 	}

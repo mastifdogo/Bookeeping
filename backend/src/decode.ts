@@ -406,3 +406,10 @@ export function decodeBillVoid(v: unknown): { reason?: string; entry_date?: stri
 	const o = object(v, "BillVoid", ["reason", "entry_date"]);
 	return { reason: str(o, "reason", "BillVoid."), entry_date: date(o, "entry_date") };
 }
+
+/** { to_account_code?: string | null, entry_date?, reason? } */
+export function decodeAccountClose(v: unknown): import("./close-account.ts").CloseInput {
+	const o = object(v, "AccountClose", ["to_account_code", "entry_date", "reason"]);
+	const p = "AccountClose.";
+	return { to_account_code: o.to_account_code === null ? null : (str(o, "to_account_code", p) ?? null), entry_date: date(o, "entry_date"), reason: str(o, "reason", p) };
+}

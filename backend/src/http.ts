@@ -5,6 +5,7 @@ import { listTags, removeTag, removeTags, setTag, setTags } from "./tags.ts";
 import { relateEntries, unrelateEntries } from "./related.ts";
 import { backgroundImage, chooseBackground, dimBackground, getBackground, removeBackground, searchWallhaven } from "./wallhaven.ts";
 import { MAX_CENTS } from "./money.ts";
+import { closeAccount, closePreview } from "./close-account.ts";
 import { createBill, getBill, listBills, payBill, removeBillPayment, updateBill, voidBill } from "./bills.ts";
 import { closeSession, consoleOpen, emit, installConsole, listen, onSessionClose, withConsoleContext } from "./console.ts";
 import { leaveRootMode, listRootActions, previewAccountDelete, requireRoot, reverseRootAction, RootNotIntactError, rootDeleteAccount, rootDeleteEntry, rootDeleteLine, rootDeleteUser, rootProblems, rootRenameUser, rootUpdateAccount, rootUpdateLine } from "./root.ts";
@@ -49,6 +50,7 @@ import {
 	decodeBillUpdate,
 	decodeBillPay,
 	decodeBillVoid,
+	decodeAccountClose,
 	parseJson,
 	plainJson,
 } from "./decode.ts";
@@ -1052,6 +1054,17 @@ async function handleUpdateEntity(c: Ctx): Promise<void> {
 async function handleEntityAccount(c: Ctx): Promise<void> {
 	const b = await decodeBody(c, true, objectBody(["role", "currency"]));
 	writeJSON(c.res, 200, await entityAccount(c.app, entityIdParam(c), String(b.role ?? ""), String(b.currency ?? "")));
+}
+
+// --- Closing an account ------------------------------------------------------
+
+async function handleClosePreview(c: Ctx): Promise<void> {
+	writeJSON(c.res, 200, await closePreview(c.app, c.params.accountCode ?? ""));
+}
+
+async function handleCloseAccount(c: Ctx): Promise<void> {
+	const input = await decodeBody(c, false, decodeAccountClose);
+	writeJSON(c.res, 200, await closeAccount(c.app, c.params.accountCode ?? "", input, c.user!.id));
 }
 
 // --- Bills -----------------------------------------------------------------
@@ -2616,6 +2629,8 @@ const ROUTES: Route[] = [
 	route("GET", "/accounts/:accountCode/delete-preview", "admin", handleRootAccountPreview),
 	route("PATCH", "/accounts/:accountCode/root", "admin", handleRootUpdateAccount),
 	route("GET", "/accounts/:accountCode/ledger", true, handleAccountLedger),
+	route("GET", "/accounts/:accountCode/close", true, handleClosePreview),
+	route("POST", "/accounts/:accountCode/close", true, handleCloseAccount),
 
 	route("GET", "/entities", true, handleListEntities),
 	route("POST", "/entities", true, handleCreateEntity),
