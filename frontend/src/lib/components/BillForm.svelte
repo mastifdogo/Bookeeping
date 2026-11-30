@@ -24,7 +24,7 @@
 	}: {
 		accounts: Account[];
 		vendors: Entity[];
-		documents: { id: number; title: string }[];
+		documents: { id: number; title: string; bill_id?: number | null }[];
 		initial?: (BillFormValue & { description_default?: boolean }) | null;
 		/** Payments count: lines, vendor and date can't change. */
 		locked?: boolean;
@@ -41,7 +41,7 @@
 	// The form's own copy, set once from what it was opened with.
 	const init = untrack(() => initial);
 	const onlyVendor = untrack(() => (vendors.length === 1 ? String(vendors[0].id) : ''));
-	let vendor = $state(init ? String(init.entity_id) : onlyVendor);
+	let vendor = $state(init?.entity_id ? String(init.entity_id) : onlyVendor);
 	let vendorName = $state('');
 	let number = $state(init?.number ?? '');
 	let billDate = $state(init?.bill_date ?? today());
@@ -179,7 +179,7 @@
 	<div class="row">
 		<label style="flex:2; min-width:14rem">Description <input bind:value={description} maxlength="500" placeholder="Bill {number || ''} - vendor" /></label>
 		<label style="flex:2; min-width:14rem">
-			The bill (document)
+			<span>The bill (document){#if documentId}&nbsp;<a href="/api/v1/documents/{documentId}/file" target="_blank" rel="noopener">open it</a>{/if}</span>
 			<select bind:value={documentId}>
 				<option value="">— none —</option>
 				{#each documents as d (d.id)}<option value={String(d.id)}>{d.title}</option>{/each}

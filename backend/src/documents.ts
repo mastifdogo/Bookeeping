@@ -26,13 +26,13 @@ import { filesDir } from "./orgs.ts";
 import { contentTypeOf, extensionOf } from "./module-storage.ts";
 import { clearExtraction, documentTagsOf, extractionUrl, getExtraction, removeDocumentTag, removeDocumentTags, setDocumentTag, setDocumentTags, setExtraction, STANDARD_FILE_TAGS, type DocumentTag, type DocumentTagChange, type ExtractionInput, type ExtractionSummary } from "./document-tags.ts";
 
-export const DOCUMENT_KINDS = ["receipt", "statement", "invoice", "other"] as const;
+export const DOCUMENT_KINDS = ["receipt", "bill", "statement", "invoice", "other"] as const;
 export type DocumentKind = (typeof DOCUMENT_KINDS)[number];
 export const DOCUMENT_ORIGINS = ["imported", "created"] as const;
 export type DocumentOrigin = (typeof DOCUMENT_ORIGINS)[number];
 export const MAX_DOCUMENT_BYTES = 100 * 1024 * 1024;
 
-const FOLDERS: Record<DocumentKind, string> = { receipt: "receipts", statement: "statements", invoice: "invoices", other: "other" };
+const FOLDERS: Record<DocumentKind, string> = { receipt: "receipts", bill: "bills", statement: "statements", invoice: "invoices", other: "other" };
 
 /** Types told from a file's first bytes. A name that claims one of these is never believed on its own. */
 const SNIFFED: { type: string; ext: string; is: (b: Buffer) => boolean }[] = [
@@ -95,6 +95,8 @@ export interface DocumentInfo {
 	url: string;
 	/** A statement an account has been reconciled against (the reconciliation is finished). */
 	reconciled: boolean;
+	/** The bill (Bills page) it is attached to, if any: one that isn't void first. */
+	bill_id: number | null;
 	/** What modules did with it: [{ module, status, note }]. */
 	marks: { module: string; status: "done" | "skipped"; note: string }[];
 	/** Its tags, shared by Ledger and every module: [{ tag, note, module_id, set_by, set_at }]. */
@@ -146,6 +148,7 @@ const SELECT = `
 	       to_char(d.doc_date, 'YYYY-MM-DD') AS doc_date, d.entity_id, e.name AS entity_name, a.code AS account_code, a.name AS account_name, d.note, u.username AS added_by,
 	       d.created_at, d.updated_at,
 	       EXISTS (SELECT 1 FROM reconciliations rc WHERE rc.document_id = d.id AND rc.status = 'finished') AS reconciled,
+	       (SELECT b.id FROM bills b WHERE b.document_id = d.id ORDER BY b.voided_at IS NOT NULL, b.id DESC LIMIT 1) AS bill_id,
 	       coalesce((SELECT jsonb_agg(jsonb_build_object('module', m.module, 'status', m.status, 'note', m.note) ORDER BY m.module)
 	                   FROM document_marks m WHERE m.document_id = d.id), '[]'::jsonb) AS marks,
 	       coalesce((SELECT jsonb_agg(jsonb_build_object('tag', t.tag, 'note', t.note, 'module_id', t.module_id, 'set_by', tu.username, 'set_at', t.created_at) ORDER BY t.id)
@@ -159,11 +162,12 @@ const SELECT = `
 	  LEFT JOIN accounts a ON a.id = d.account_id
 	  LEFT JOIN users u ON u.id = d.created_by`;
 
-type Row = Omit<DocumentInfo, "id" | "entity_id" | "url" | "extracted"> & { id: bigint; entity_id: bigint | null; extracted: Omit<ExtractionSummary, "url"> | null };
+type Row = Omit<DocumentInfo, "id" | "entity_id" | "url" | "extracted" | "bill_id"> & { id: bigint; entity_id: bigint | null; bill_id: bigint | null; extracted: Omit<ExtractionSummary, "url"> | null };
 const toInfo = (r: Row): DocumentInfo => ({
 	...r,
 	id: Number(r.id),
 	entity_id: r.entity_id === null ? null : Number(r.entity_id),
+	bill_id: r.bill_id === null ? null : Number(r.bill_id),
 	url: `/api/v1/documents/${r.id}/file`,
 	extracted: r.extracted ? { ...r.extracted, url: extractionUrl(r.id) } : null,
 });

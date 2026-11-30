@@ -16,6 +16,7 @@
 	type Kind = Document['kind'];
 	const KINDS: { id: Kind; one: string; many: string }[] = [
 		{ id: 'receipt', one: 'Receipt', many: 'Receipts' },
+		{ id: 'bill', one: 'Bill', many: 'Bills' },
 		{ id: 'statement', one: 'Statement', many: 'Statements' },
 		{ id: 'invoice', one: 'Invoice', many: 'Invoices' },
 		{ id: 'other', one: 'Other', many: 'Other' }
@@ -191,7 +192,7 @@
 	{#if canEdit}<button class="primary" onclick={startImport}>{importing ? 'Close' : '+ Import files'}</button>{/if}
 </div>
 <p class="muted small">
-	Every file kept in Ledger: receipts, statements and invoices you import, files made in Ledger, and the files modules work with,
+	Every file kept in Ledger: receipts, bills, statements and invoices you import, files made in Ledger, and the files modules work with,
 	filed by kind and year. Tags are shared with every module, and data read out of a file is kept with it so it is read once. The
 	files are on the data share and in every backup.
 </p>
@@ -375,7 +376,11 @@
 											</div>
 										{/if}
 									</td>
-									<td>{kindName(d.kind)}</td>
+									<td>
+										{kindName(d.kind)}
+										{#if d.bill_id}<div class="small"><a href="/bills/{d.bill_id}">Open the bill</a></div>
+										{:else if d.kind === 'bill' && canEdit}<div class="small"><a href="/bills/new?document={d.id}">Enter the bill</a></div>{/if}
+									</td>
 									<td>{d.doc_date ?? ''}</td>
 									<td>{#if d.account_code}<span class="mono">{d.account_code}</span> {d.account_name}{/if}</td>
 									<td>{d.entity_name ?? ''}</td>

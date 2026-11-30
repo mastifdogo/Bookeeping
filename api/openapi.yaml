@@ -5219,10 +5219,11 @@ components:
                   created_at: { type: string, format: date-time }
     DocumentKind:
       type: string
-      enum: [receipt, statement, invoice, other]
+      enum: [receipt, bill, statement, invoice, other]
+      description: "bill: a vendor's bill (filed in bills/); invoice: a customer's invoice"
     Document:
       type: object
-      required: [id, kind, origin, source, title, filename, path, content_type, size_bytes, sha256, doc_date, entity_id, entity_name, account_code, account_name, note, added_by, created_at, updated_at, url, reconciled, marks, tags, extracted]
+      required: [id, kind, origin, source, title, filename, path, content_type, size_bytes, sha256, doc_date, entity_id, entity_name, account_code, account_name, note, added_by, created_at, updated_at, url, reconciled, bill_id, marks, tags, extracted]
       properties:
         id: { type: integer }
         kind: { $ref: '#/components/schemas/DocumentKind' }
@@ -5245,6 +5246,7 @@ components:
         updated_at: { type: string, format: date-time }
         url: { type: string }
         reconciled: { type: boolean, description: A statement an account has been reconciled against (the reconciliation is finished) }
+        bill_id: { type: integer, nullable: true, description: "The bill (Bills page) it is attached to, if any; one that isn't void first" }
         marks:
           type: array
           items:

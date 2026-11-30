@@ -531,8 +531,9 @@ invoices that people import on the **Documents** page or that a module
 brings in, PDFs made in Ledger (an invoice a module draws up, a report), and
 since Ledger 0.27.0 any other file a module keeps: CSV, OFX and QFX
 statements, saved emails, spreadsheets, exports. (Ledger 0.19.0 to 0.26
-took PDFs and PNG/JPEG scans only.) Each has a kind (`receipt`,
-`statement`, `invoice`, `other`), an origin (`imported` or `created`), an
+took PDFs and PNG/JPEG scans only.) Each has a kind (`receipt`, `bill`
+(a vendor's bill, since Ledger 0.40.0; `invoice` before), `statement`,
+`invoice` (a customer's), `other`), an origin (`imported` or `created`), an
 optional date, customer or vendor (`entity_id`) and note. The files are
 ordinary files on the data share, filed as
 `<kind>s/<year>/<id>-<name>.<ext>`, and every backup carries them.

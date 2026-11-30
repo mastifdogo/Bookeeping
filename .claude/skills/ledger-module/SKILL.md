@@ -350,17 +350,6 @@ Decide, and state briefly to the user:
   without setting them back, and show the module's own status from
   `ctx.ledger.payments(entryId)` so it can't disagree. Set `paid` yourself
   only where there is no payment entry to link (a person marks it paid).
-  Since Ledger 0.39.0 Ledger keeps bills itself (its Bills page): a module
-  that handles vendors' bills enters them with `ctx.bills.create({
-  entity_id, bill_date, lines: [{ account_code, amount_cents, memo? }],
-  number?, due_date?, document_id? }, req.user)` instead of posting the
-  entry and tagging it, pays them with `ctx.bills.pay(id, { account_code,
-  entry_date, amount_cents } | { entry_id, amount_cents? }, req.user)`
-  (parts allowed), and changes or voids them with `ctx.bills.update` /
-  `ctx.bills.void`; read `status`, `paid_cents` and `left_cents` from the
-  bill, follow `ctx.bills.onChange`, and keep only the module's own extra
-  data in its tables, keyed by the bill's `id`. On an older Ledger
-  (`ctx.bills` undefined) fall back to posting and linking payments.
   When the bank or card side of an entry isn't known yet, don't make a
   clearing account: post that side to the tagged accounts payable or
   receivable as a stand-in, and when the bank or card transaction turns
@@ -388,6 +377,48 @@ Decide, and state briefly to the user:
   sub-accounts under their parent) and use a parent's
   `total_balance_cents` for group totals; post to whichever account the
   user picks, parent or sub-account.
+- **Bills are Ledger's** (Ledger ≥ 0.39.0): Ledger keeps vendors' bills
+  itself, on its Bills page, and every module shares them. A module that
+  handles bills (reads them from mail or uploads, sorts them, pays them)
+  never posts a bill's entry or keeps a bills table of its own:
+  - Enter: `const b = await ctx.bills.create({ entity_id, bill_date,
+    lines: [{ account_code, amount_cents, memo? }], number?, due_date?,
+    description?, memo?, document_id?, currency? }, req.user)`. Ledger posts
+    the entry (lines debited, the vendor's own account credited), tags it
+    `unpaid` and returns the bill: `{ id, vendor, number, bill_date,
+    due_date, currency, total_cents, paid_cents, left_cents, status ("open"
+    | "partially_paid" | "paid" | "void"), overdue, entry_id, document_id,
+    module_id, lines, payments, href }`. `number` (the vendor's own) is
+    unique per vendor among bills that aren't void: look first with
+    `ctx.bills.list({ entity_id, q: number })` so the same bill isn't
+    entered twice (a second one answers 409).
+  - Pay: `ctx.bills.pay(id, { account_code, entry_date, amount_cents,
+    reference? }, req.user)` posts a payment, in part or in full (never more
+    than `left_cents`); `ctx.bills.pay(id, { entry_id, amount_cents? },
+    req.user)` links an entry already in the books (a bank import) instead;
+    `ctx.bills.removePayment(id, entryId, req.user)` takes one off.
+  - Change: `ctx.bills.update(id, { ...fields, lines?, reason? }, req.user)`
+    (lines, vendor and date only while nothing is paid: 409 otherwise);
+    `ctx.bills.void(id, { reason? }, req.user)` reverses it and is refused
+    while payments count.
+  - Read `status`, `paid_cents`, `left_cents` and `overdue` from the bill
+    (`ctx.bills.get` / `list({ status, entity_id, from, to, q })`), never
+    work them out; follow `ctx.bills.onChange(({ bill_id, action, entry_id,
+    module_id }) => …)` for changes anyone makes. Link to `b.href` (a page of
+    Ledger) rather than drawing the bill again. Keep only what is the
+    module's own (a suggestion, where it came from) in its tables, keyed by
+    the bill's `id`.
+  - The bill's file goes in Documents with **kind `"bill"`** (Ledger ≥
+    0.40.0: the Bills tab, `bills/<year>/`); `invoice` is a customer's
+    invoice. Pass its id as `document_id`: Ledger files an attached document
+    as a bill (and sets its vendor and date when missing), and every
+    document carries `bill_id`, the bill it is attached to, so a module can
+    tell which bill files are still to be entered (`ctx.documents.list({
+    kind: "bill" })`, `bill_id === null`). On a Ledger before 0.40.0 file
+    bills as `invoice`.
+  - On a Ledger before 0.39.0 (`ctx.bills` undefined) fall back to posting
+    the entry, tagging it `unpaid` and linking payments as above, and set
+    `"ledger"` in the manifest accordingly.
 - **Organizations**: each organization's books (and the module's schema) are
   a separate database, and requests already run in the user's current one.
   Don't add organization columns. Background jobs that touch the books loop

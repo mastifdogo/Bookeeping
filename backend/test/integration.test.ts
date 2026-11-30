@@ -2213,6 +2213,52 @@ test("A posted entry's amounts can be changed, and every change is logged", asyn
 	expectStatus(await call("PATCH", `/journal-entries/999999/amounts`, { lines: [line(1, 200, 0)] }), 404);
 });
 
+test("Documents: bills have their own kind and folder, and a file attached to a bill is filed there", async (t) => {
+	const ta = await setupTestApp(t);
+	if (!ta) return;
+	const { app, call, request } = ta;
+	const cookie = `${SESSION_COOKIE}=${ta.token}`;
+	const upload = (filename: string, text: string, fields: Record<string, string>) => {
+		const boundary = "----docs" + Math.random().toString(16).slice(2);
+		const body = Buffer.concat([
+			...Object.entries(fields).map(([k, v]) => Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`)),
+			Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: application/pdf\r\n\r\n`),
+			Buffer.from(`%PDF-1.4\n${text}\n%%EOF\n`),
+			Buffer.from(`\r\n--${boundary}--\r\n`),
+		]);
+		return request("POST", "/api/v1/documents", { rawBody: body, cookie, headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` } });
+	};
+	await createAccount(ta, "6100", "Utilities", "expense", "CAD");
+	const hydro = (await call("POST", "/entities", { name: "Hydro One", is_vendor: true })).json();
+	const root = path.join(app.csvDir, ".modules", "_documents");
+
+	// A bill uploaded as one: its own kind and folder, not yet on a bill.
+	let r = await upload("hydro-nov.pdf", "hydro nov", { kind: "bill", doc_date: "2026-11-02" });
+	expectStatus(r, 201);
+	const nov = r.json();
+	assert.deepEqual([nov.kind, nov.path, nov.bill_id], ["bill", `bills/2026/${nov.id}-hydro-nov.pdf`, null]);
+	assert.deepEqual((await call("GET", "/documents?kind=bill")).json().data.map((d: any) => d.id), [nov.id]);
+
+	// Entered as a bill: the document knows its bill, and gets the vendor.
+	r = await call("POST", "/bills", { entity_id: hydro.id, bill_date: "2026-11-02", document_id: nov.id, lines: [{ account_code: "6100", amount_cents: 9000 }] });
+	expectStatus(r, 201);
+	const bill = r.json();
+	let d = (await call("GET", `/documents/${nov.id}`)).json();
+	assert.deepEqual([d.bill_id, d.entity_id, d.kind], [bill.id, hydro.id, "bill"]);
+
+	// A file filed as an invoice (as bills were before) moves to the bills folder when attached to a bill.
+	const old = (await upload("hydro-oct.pdf", "hydro oct", { kind: "invoice" })).json();
+	assert.match(old.path, /^invoices\//);
+	expectStatus(await call("PATCH", `/bills/${bill.id}`, { document_id: old.id }), 200);
+	d = (await call("GET", `/documents/${old.id}`)).json();
+	assert.deepEqual([d.kind, d.bill_id, d.doc_date], ["bill", bill.id, "2026-11-02"]);
+	assert.equal(d.path, `bills/2026/${old.id}-hydro-oct.pdf`);
+	assert.equal((await readFile(path.join(root, d.path))).toString(), "%PDF-1.4\nhydro oct\n%%EOF\n");
+	// The first file is no longer the bill's.
+	assert.equal((await call("GET", `/documents/${nov.id}`)).json().bill_id, null);
+	assert.ok((await call("GET", "/documents")).json().folders.some((f: any) => f.kind === "bill" && f.count === 2));
+});
+
 test("Documents: PDFs of receipts, statements and invoices, shared with modules", async (t) => {
 	const ta = await setupTestApp(t);
 	if (!ta) return;

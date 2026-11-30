@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import BillForm from '#lib/components/BillForm.svelte';
@@ -9,11 +10,15 @@
 	let { data }: PageProps = $props();
 	let busy = $state(false);
 	let error = $state<unknown>(null);
-	// ?vendor=<id> starts with that vendor chosen.
-	const preset = Number(page.url.searchParams.get('vendor')) || null;
-	const initial: BillFormValue | null = preset
-		? { entity_id: preset, number: '', bill_date: today(), due_date: null, description: '', memo: '', document_id: null, lines: [] }
-		: null;
+	// ?vendor=<id> starts with that vendor chosen; ?document=<id> (from the Bills tab under Documents) with that file attached,
+	// and its vendor and date when it has them.
+	const q = page.url.searchParams;
+	const doc = untrack(() => data.documents.find((d) => d.id === Number(q.get('document'))));
+	const preset = Number(q.get('vendor')) || doc?.entity_id || 0;
+	const initial: BillFormValue | null =
+		preset || doc
+			? { entity_id: preset, number: '', bill_date: doc?.doc_date ?? today(), due_date: null, description: '', memo: '', document_id: doc?.id ?? null, lines: [] }
+			: null;
 
 	async function save(b: BillFormValue) {
 		busy = true;

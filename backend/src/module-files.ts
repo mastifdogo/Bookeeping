@@ -22,7 +22,7 @@ export type FileStatus = "new" | "accepted" | "done" | "rejected";
 export const MAX_FILE_BYTES = MAX_DOCUMENT_BYTES;
 
 /** The folder of Documents a handed-over file is filed in. */
-const DOCUMENT_KIND: Record<FileKind, DocumentKind> = { transaction: "other", receipt: "receipt", statement: "statement", bill: "invoice", customer: "other", vendor: "other", entity: "other" };
+const DOCUMENT_KIND: Record<FileKind, DocumentKind> = { transaction: "other", receipt: "receipt", statement: "statement", bill: "bill", customer: "other", vendor: "other", entity: "other" };
 
 export interface FileSummary {
 	id: number;

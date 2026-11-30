@@ -3905,8 +3905,11 @@ export interface components {
                 }[];
             };
         };
-        /** @enum {string} */
-        DocumentKind: "receipt" | "statement" | "invoice" | "other";
+        /**
+         * @description bill: a vendor's bill (filed in bills/); invoice: a customer's invoice
+         * @enum {string}
+         */
+        DocumentKind: "receipt" | "bill" | "statement" | "invoice" | "other";
         Document: {
             id: number;
             kind: components["schemas"]["DocumentKind"];
@@ -3940,6 +3943,8 @@ export interface components {
             url: string;
             /** @description A statement an account has been reconciled against (the reconciliation is finished) */
             reconciled: boolean;
+            /** @description The bill (Bills page) it is attached to, if any; one that isn't void first */
+            bill_id: number | null;
             marks: {
                 module: string;
                 /** @enum {string} */

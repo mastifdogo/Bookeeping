@@ -672,7 +672,7 @@ A file taken in (uploaded, fetched from mail, downloaded) is filed with
 files are on the data share and in backups.
 
 ```js
-const { data, total } = await ctx.documents.list({ kind?: "receipt" | "statement" | "invoice" | "other", origin?: "imported" | "created", source?, year?, entity_id?, account_code?, q?,
+const { data, total } = await ctx.documents.list({ kind?: "receipt" | "bill" | "statement" | "invoice" | "other", origin?: "imported" | "created", source?, year?, entity_id?, account_code?, q?,
   tag?: "paid", extracted?: false, content_type?: "text/csv" | "image/*", unmarked?: true, limit?: 100, offset? });
 // doc: { id, kind, origin, source ("user" | module id), title, filename, path, content_type, size_bytes, sha256,
 //        doc_date ("YYYY-MM-DD" | null), entity_id, entity_name, account_code, account_name, note, added_by, created_at, updated_at, url,
@@ -698,8 +698,11 @@ ctx.documents.maxBytes;                      // 100 MB
   `application/octet-stream`. A name that says PDF or picture is not believed
   unless the bytes agree. PDFs, pictures and plain text/CSV open in the
   browser at `url`; everything else downloads (nothing is ever run as a page).
-- `kind` is the folder: `receipt`, `statement`, `invoice` (bills too) or
-  `other`. Use tags for anything finer.
+- `kind` is the folder: `receipt`, `bill` (a vendor's bill, Ledger ≥
+  0.40.0; before that bills were `invoice`), `statement`, `invoice` (a
+  customer's invoice) or `other`. Use tags for anything finer. A document
+  attached to a bill (`ctx.bills`, `document_id`) is filed as `bill` by
+  Ledger; documents carry `bill_id`, the bill they are attached to.
 - The same bytes twice answer 409 (`err.document_id` is the document that has
   them); `ensure` does that for you. Never store a second copy.
 - `account_code` (Ledger ≥ 0.19.1) is the bank, card or loan account a

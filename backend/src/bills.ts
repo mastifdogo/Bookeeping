@@ -18,6 +18,7 @@
 import type { App } from "./app.ts";
 import { queryRow, queryRows, withTx, type Queryable } from "./db.ts";
 import { dateYear, parseDate, today } from "./date.ts";
+import { getDocument, updateDocument } from "./documents.ts";
 import { ensureEntityAccount } from "./entity-accounts.ts";
 import { ConflictError, NotFoundError, ValidationError } from "./errors.ts";
 import { checkLinesPostable, editJournalEntry, insertJournalEntry, jsonFieldNames, lockAccounts, validateEntry } from "./ledger.ts";
@@ -476,8 +477,29 @@ export async function insertBill(tx: Queryable, input: BillCreate, by: By): Prom
 	return { bill: Number(row!.id), entry: entryId };
 }
 
-/** After a new bill is committed: its entry tagged unpaid, modules told. */
+/**
+ * The document attached to a bill is filed as one (kind "bill": the Bills
+ * tab under Documents, the bills folder), with the vendor when it has none.
+ * Best effort: the bill stands even if the file can't be moved.
+ */
+export async function fileBillDocument(app: App, billId: number): Promise<void> {
+	const b = await queryRow<{ document_id: bigint | null; entity_id: bigint; bill_date: string }>(app.db, `SELECT document_id, entity_id, bill_date FROM bills WHERE id = $1`, [billId]);
+	if (!b || b.document_id === null) return;
+	try {
+		const d = await getDocument(app, Number(b.document_id));
+		const change: Record<string, unknown> = {};
+		if (d.kind !== "bill") change.kind = "bill";
+		if (d.entity_id === null) change.entity_id = Number(b.entity_id);
+		if (d.doc_date === null) change.doc_date = b.bill_date;
+		if (Object.keys(change).length > 0) await updateDocument(app, d.id, change);
+	} catch (err) {
+		log.warn("filing a bill's document failed", { bill: billId, err: (err as Error).message });
+	}
+}
+
+/** After a new bill is committed: its document filed, its entry tagged unpaid, modules told. */
 export async function billCreated(app: App, made: { bill: number; entry: bigint }, by: By): Promise<void> {
+	await fileBillDocument(app, made.bill);
 	await setTag(app, made.entry, { tag: "unpaid" }, by).catch((err: Error) => log.warn("tagging a new bill unpaid failed", { bill: made.bill, err: err.message }));
 	announce(app, { bill_id: made.bill, action: "created", entry_id: Number(made.entry), module_id: by.moduleId });
 }
@@ -577,6 +599,7 @@ export async function updateBill(app: App, id: number, input: BillUpdate, by: By
 		`UPDATE bills SET number = $2, bill_date = $3, due_date = $4, memo = $5, document_id = $6, updated_at = now() WHERE id = $1`,
 		[id, number, billDate, due, input.memo ?? r.memo, input.document_id === undefined ? r.document_id : input.document_id],
 	);
+	if (input.document_id !== undefined) await fileBillDocument(app, id);
 	announce(app, { bill_id: id, action: "updated", entry_id: Number(entryId), module_id: by.moduleId });
 	return getBill(app, id);
 }

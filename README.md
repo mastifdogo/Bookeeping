@@ -608,7 +608,7 @@ again.
 ### Documents
 
 **Documents** (sidebar) keeps every file behind the books, of any type:
-receipts, statements and invoices you import (several at once, by choosing
+receipts, bills, statements and invoices you import (several at once, by choosing
 or dropping files), files made in Ledger, such as an invoice a module draws
 up, and the files modules work with (CSV and OFX statements, saved emails,
 spreadsheets). It is the one file store: modules keep no files of their own.
@@ -617,7 +617,10 @@ the bank or card account it belongs to (a statement's account, also set when
 you reconcile against it) and a note.
 They are filed as ordinary files on the data share, in folders by kind and
 year (`receipts/2026/…`), listed with folders, a search box and filters, and
-carried in every backup. The same file can't be imported twice. PDFs,
+carried in every backup. Vendors' bills have their own tab (**Bills**,
+filed in `bills/`): each shows the bill it is attached to on the Bills
+page, or offers to enter one from it, and a file attached to a bill is
+filed there by itself. The same file can't be imported twice. PDFs,
 pictures and plain text open in the browser; anything else downloads.
 
 **Tags** on a file (posted, paid, billed, overdue, or any word) are shared by
