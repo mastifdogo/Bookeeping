@@ -3692,7 +3692,7 @@ export interface components {
         ShareTarget: {
             enabled: boolean;
             /**
-             * @description smb: Ledger connects to the SMB share itself; nfs: Ledger connects to the NFS export itself (NFSv3); folder: a directory already mounted into the container
+             * @description smb: Ledger connects to the SMB share itself; nfs: Ledger connects to the NFS export itself (NFSv4.2); folder: a directory already mounted into the container
              * @enum {string}
              */
             mode: "smb" | "nfs" | "folder";

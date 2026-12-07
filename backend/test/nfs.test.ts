@@ -1,4 +1,4 @@
-// Backups to an NFS export, against the fake NFS server in fake-nfs.ts.
+// Backups to an NFS export (NFSv4.2), against the fake NFS server in fake-nfs.ts.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -10,17 +10,17 @@ import { withNfs } from "../src/nfs.ts";
 import { checkShare, defaultConfig, fetchShareBackup, listShareDumps, nfsPlaceChanged, shareLabel, testShare, type ShareTarget } from "../src/backup.ts";
 import { ValidationError } from "../src/errors.ts";
 
-async function setup(t: import("node:test").TestContext) {
+async function setup(t: import("node:test").TestContext, minor?: number) {
 	const root = await mkdtemp(path.join(tmpdir(), "ledger-nfs-"));
-	const exp = path.join(root, "export");
+	const exp = path.join(root, "server", "mnt", "tank", "backups");
 	const work = path.join(root, "work");
-	await mkdir(exp);
-	const srv = await startFakeNfs(exp);
-	const prev = process.env.LEDGER_NFS_PORTMAP_PORT;
-	process.env.LEDGER_NFS_PORTMAP_PORT = String(srv.port);
+	await mkdir(exp, { recursive: true });
+	const srv = await startFakeNfs(path.join(root, "server"), { minor });
+	const prev = process.env.LEDGER_NFS_PORT;
+	process.env.LEDGER_NFS_PORT = String(srv.port);
 	t.after(async () => {
-		if (prev === undefined) delete process.env.LEDGER_NFS_PORTMAP_PORT;
-		else process.env.LEDGER_NFS_PORTMAP_PORT = prev;
+		if (prev === undefined) delete process.env.LEDGER_NFS_PORT;
+		else process.env.LEDGER_NFS_PORT = prev;
 		await srv.close();
 		await rm(root, { recursive: true, force: true });
 	});
@@ -65,9 +65,9 @@ test("NFS: test, write, list, fetch and remove", async (t) => {
 
 	const bad = await testShare({ ...share, share: "/mnt/nope" }, work);
 	assert.equal(bad.ok, false);
-	assert.match(bad.message, /no export by that path/);
+	assert.match(bad.message, /no export \/mnt\/nope on the server/);
 
-	// A file bigger than one WRITE (the fake allows 4 KiB) and a folder tree, then read back.
+	// A file bigger than one WRITE (the fake allows about 4 KiB) and a folder tree, then read back.
 	const big = Buffer.alloc(50_000);
 	for (let i = 0; i < big.length; i++) big[i] = (i * 7) % 251;
 	const src = path.join(work, "big.bin");
@@ -100,11 +100,21 @@ test("NFS: test, write, list, fetch and remove", async (t) => {
 	assert.deepEqual(await readFile(path.join(dest, "ledger.dump")), big);
 	assert.deepEqual(await readFile(path.join(dest, "files", "a.pdf")), big);
 	await assert.rejects(fetchShareBackup(share, work, "ledger-2026-01-01_00-00-00+0000", dest), /no longer on/);
+	// Every session was ended.
+	assert.ok(srv.sessions.created >= 5);
+	assert.equal(srv.sessions.destroyed, srv.sessions.created);
+});
+
+test("NFS: a server without NFS 4.2", async (t) => {
+	const { work, share } = await setup(t, 1);
+	const r = await testShare(share, work);
+	assert.equal(r.ok, false);
+	assert.match(r.message, /doesn't offer NFS 4\.2/);
 });
 
 test("NFS: a server that isn't there", async (t) => {
 	const { work, share } = await setup(t);
-	process.env.LEDGER_NFS_PORTMAP_PORT = "1"; // nothing listens on port 1
+	process.env.LEDGER_NFS_PORT = "1"; // nothing listens on port 1
 	const r = await testShare(share, work);
 	assert.equal(r.ok, false);
 	assert.match(r.message, /refused the connection/);

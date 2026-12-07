@@ -3366,20 +3366,22 @@ test("backups: settings from Ledger 0.11.2 (TrueNAS folder) carry over", async (
 	assert.equal(info.status.results[0].target, "share");
 });
 
-test("backups: straight to an NFS export", async (t) => {
+test("backups: straight to an NFS export (NFSv4.2)", async (t) => {
 	const ta = await setupTestApp(t);
 	if (!ta) return;
 	const { app, call } = ta;
 	await mkdir(app.backup.dir, { mode: 0o700 });
-	const exp = await mkdtemp(path.join(tmpdir(), "ledger-nfs-"));
-	const srv = await startFakeNfs(exp);
-	const prev = process.env.LEDGER_NFS_PORTMAP_PORT;
-	process.env.LEDGER_NFS_PORTMAP_PORT = String(srv.port);
+	const top = await mkdtemp(path.join(tmpdir(), "ledger-nfs-"));
+	const exp = path.join(top, "mnt", "tank", "backups");
+	await mkdir(exp, { recursive: true });
+	const srv = await startFakeNfs(top);
+	const prev = process.env.LEDGER_NFS_PORT;
+	process.env.LEDGER_NFS_PORT = String(srv.port);
 	t.after(async () => {
-		if (prev === undefined) delete process.env.LEDGER_NFS_PORTMAP_PORT;
-		else process.env.LEDGER_NFS_PORTMAP_PORT = prev;
+		if (prev === undefined) delete process.env.LEDGER_NFS_PORT;
+		else process.env.LEDGER_NFS_PORT = prev;
 		await srv.close();
-		await rm(exp, { recursive: true, force: true });
+		await rm(top, { recursive: true, force: true });
 	});
 	const nfs = { enabled: true, mode: "nfs", server: "127.0.0.1", share: "/mnt/tank/backups", directory: "ledger", uid: 1000, gid: 1000, keep_days: 7 };
 	const schedule = { enabled: false, days: [1], time: "02:30", timezone: "UTC" };

@@ -1,22 +1,22 @@
-// A small NFSv3 client (RFC 1813, over TCP) for backups to an NFS export.
+// A small NFSv4.2 client (RFC 8881 and 7862, over TCP) for backups to an NFS
+// export.
 //
 // Ledger runs in an unprivileged container, where NFS can't be mounted, so it
-// talks the protocol itself, the way smbclient does for SMB: the portmapper
-// (port 111) names the MOUNT and NFS ports, MOUNT gives the export's root
-// file handle, and NFS calls do the rest. Credentials are AUTH_SYS (a uid and
-// gid, no password), sent from an ordinary (non-reserved) port, so the export
-// must allow that: "Allow non-root mount" / insecure, and usually a Mapall
-// user so the files belong to one NAS user whatever uid is sent.
+// talks the protocol itself, the way smbclient does for SMB: one TCP
+// connection to port 2049, a session (EXCHANGE_ID, CREATE_SESSION), then
+// COMPOUND calls that each start with SEQUENCE. Credentials are AUTH_SYS (a
+// uid and gid, no password), sent from an ordinary (non-reserved) port, so the
+// export must allow that: "Allow non-root mount" / insecure, and usually a
+// Mapall user so the files belong to one NAS user whatever uid is sent.
 
 import net from "node:net";
 import os from "node:os";
 import { createReadStream, createWriteStream } from "node:fs";
 
-const PORTMAP = 100000;
-const MOUNT = 100005;
 const NFS = 100003;
 
-const portmapPort = () => Number(process.env.LEDGER_NFS_PORTMAP_PORT) || 111;
+/** The server's NFS port: 2049 (LEDGER_NFS_PORT only for tests). */
+const nfsPort = () => Number(process.env.LEDGER_NFS_PORT) || 2049;
 
 // ---------------------------------------------------------------------------
 // XDR
@@ -38,6 +38,12 @@ export class XdrWriter {
 	}
 	bool(v: boolean): this {
 		return this.u32(v ? 1 : 0);
+	}
+	i64(v: number): this {
+		const b = Buffer.alloc(8);
+		b.writeBigInt64BE(BigInt(Math.trunc(v)));
+		this.parts.push(b);
+		return this;
 	}
 	/** Fixed-length opaque (no length word). */
 	fixed(b: Buffer): this {
@@ -75,6 +81,19 @@ export class XdrReader {
 	u64(): number {
 		this.need(8);
 		const v = this.b.readBigUInt64BE(this.off);
+		this.off += 8;
+		return Number(v);
+	}
+	/** A 64-bit value kept whole (cookies, ids). */
+	u64n(): bigint {
+		this.need(8);
+		const v = this.b.readBigUInt64BE(this.off);
+		this.off += 8;
+		return v;
+	}
+	i64(): number {
+		this.need(8);
+		const v = this.b.readBigInt64BE(this.off);
 		this.off += 8;
 		return Number(v);
 	}
@@ -244,7 +263,7 @@ const AUTH_STAT: Record<number, string> = {
 };
 const ACCEPT_STAT: Record<number, string> = {
 	1: "the server doesn't offer this program (is NFS turned on?)",
-	2: "the server doesn't offer NFS version 3 (turn on NFSv3 on the NAS)",
+	2: "the server doesn't offer NFS version 4 (turn on NFSv4 on the NAS)",
 	3: "the server doesn't support this call",
 	4: "the server couldn't read a call",
 	5: "the server had an error",
@@ -259,12 +278,51 @@ function netError(e: Error, host: string, port: number): Error {
 	return new Error(`NFS: ${e.message}`);
 }
 
+
 // ---------------------------------------------------------------------------
-// NFSv3
+// NFSv4.2
 // ---------------------------------------------------------------------------
 
-const NFS3ERR: Record<number, string> = {
-	1: "not permitted (check the export's owner or Mapall user)",
+const MINOR = 2;
+
+// Operations.
+const OP = {
+	CLOSE: 4,
+	COMMIT: 5,
+	CREATE: 6,
+	GETATTR: 9,
+	GETFH: 10,
+	LOOKUP: 15,
+	OPEN: 18,
+	PUTFH: 22,
+	PUTROOTFH: 24,
+	READ: 25,
+	READDIR: 26,
+	REMOVE: 28,
+	RENAME: 29,
+	SAVEFH: 32,
+	WRITE: 38,
+	EXCHANGE_ID: 42,
+	CREATE_SESSION: 43,
+	DESTROY_SESSION: 44,
+	SEQUENCE: 53,
+	DESTROY_CLIENTID: 57,
+	RECLAIM_COMPLETE: 58,
+} as const;
+
+// Attributes (by number) and their bitmap words.
+const A_TYPE = 1;
+const A_SIZE = 4;
+const A_FILEHANDLE = 19;
+const A_MODE = 33;
+const A_SPACE_AVAIL = 42;
+const A_TIME_MODIFY = 53;
+
+const NF4REG = 1;
+const NF4DIR = 2;
+
+const NFS4ERR: Record<number, string> = {
+	1: "not permitted (allow non-root mounts on the NAS, and check the export's owner or Mapall user)",
 	2: "not found",
 	5: "I/O error on the server",
 	13: "permission denied (check the export's owner or Mapall user)",
@@ -283,27 +341,22 @@ const NFS3ERR: Record<number, string> = {
 	10004: "not supported",
 	10006: "server fault",
 	10008: "the server is busy; try again",
+	10013: "the server has just restarted; try again in a minute",
+	10016: "the export doesn't allow AUTH_SYS (sys) security",
+	10021: "the server doesn't offer NFS 4.2 (turn on NFSv4 on the NAS)",
+	10052: "the server forgot the session",
 };
 
 export class NfsError extends Error {
 	status: number;
 	constructor(status: number, what: string) {
-		super(`NFS: ${what}: ${NFS3ERR[status] ?? `error ${status}`}`);
+		super(`NFS: ${what}: ${NFS4ERR[status] ?? `error ${status}`}`);
 		this.status = status;
 	}
 }
 
-const MNTERR: Record<number, string> = {
-	1: "the server doesn't allow this computer to use the export (check the export's allowed hosts/networks)",
-	2: "there is no export by that path on the server",
-	13: "the server doesn't allow this computer to use the export (check the export's allowed hosts/networks, and allow non-root mounts)",
-	20: "the export path is not a folder",
-	22: "the export path is not valid",
-};
-
 export interface NfsAttr {
 	type: number; // 1 file, 2 directory
-	mode: number;
 	size: number;
 	mtime: number; // ms
 }
@@ -314,33 +367,85 @@ export interface NfsEntry {
 	attr: NfsAttr;
 }
 
-const NF3REG = 1;
-const NF3DIR = 2;
+/** A bitmap4 of attribute numbers. */
+function bitmap(w: XdrWriter, attrs: number[]): XdrWriter {
+	const words: number[] = [];
+	for (const a of attrs) {
+		const i = a >> 5;
+		while (words.length <= i) words.push(0);
+		words[i] = (words[i]! | (1 << (a & 31))) >>> 0;
+	}
+	w.u32(words.length);
+	for (const x of words) w.u32(x);
+	return w;
+}
 
-function readFattr(r: XdrReader): NfsAttr {
-	const type = r.u32();
-	const mode = r.u32();
-	r.u32(); // nlink
-	r.u32(); // uid
-	r.u32(); // gid
-	const size = r.u64();
-	r.u64(); // used
-	r.u32(), r.u32(); // rdev
-	r.u64(); // fsid
-	r.u64(); // fileid
-	r.u32(), r.u32(); // atime
-	const ms = r.u32() * 1000 + Math.floor(r.u32() / 1e6);
-	r.u32(), r.u32(); // ctime
-	return { type, mode, size, mtime: ms };
+function readBitmap(r: XdrReader): Set<number> {
+	const n = r.u32();
+	const set = new Set<number>();
+	for (let i = 0; i < n; i++) {
+		const x = r.u32();
+		for (let b = 0; b < 32; b++) if (x & (1 << b)) set.add(i * 32 + b);
+	}
+	return set;
 }
-const postOpAttr = (r: XdrReader): NfsAttr | null => (r.bool() ? readFattr(r) : null);
-function skipWcc(r: XdrReader) {
-	if (r.bool()) (r.u64(), r.u32(), r.u32(), r.u32(), r.u32()); // pre_op: size, mtime, ctime
-	postOpAttr(r);
+
+/** A fattr4, of the attributes this client asks for (the server sends them in attribute order). */
+function readFattr(r: XdrReader): NfsAttr & { fh?: Buffer; avail?: number } {
+	const set = readBitmap(r);
+	const v = new XdrReader(r.opaque());
+	const out: NfsAttr & { fh?: Buffer; avail?: number } = { type: 0, size: 0, mtime: 0 };
+	for (const a of [...set].sort((x, y) => x - y)) {
+		if (a === A_TYPE) out.type = v.u32();
+		else if (a === A_SIZE) out.size = v.u64();
+		else if (a === A_FILEHANDLE) out.fh = Buffer.from(v.opaque());
+		else if (a === A_MODE) v.u32();
+		else if (a === A_SPACE_AVAIL) out.avail = v.u64();
+		else if (a === A_TIME_MODIFY) out.mtime = v.i64() * 1000 + Math.floor(v.u32() / 1e6);
+		else break; // not asked for: nothing after it can be read
+	}
+	return out;
 }
-const dirop = (w: XdrWriter, dir: Buffer, name: string) => w.opaque(dir).string(name);
-/** sattr3 setting only the mode. */
-const sattrMode = (w: XdrWriter, mode: number) => w.bool(true).u32(mode).bool(false).bool(false).bool(false).u32(0).u32(0);
+
+/** fattr4 setting the mode (and the size, for a file emptied as it's opened). */
+function setAttrs(w: XdrWriter, mode: number, size?: number): XdrWriter {
+	bitmap(w, size === undefined ? [A_MODE] : [A_SIZE, A_MODE]);
+	const v = new XdrWriter();
+	if (size !== undefined) v.u64(size);
+	v.u32(mode);
+	return w.opaque(v.buffer());
+}
+
+const skipChangeInfo = (r: XdrReader) => (r.bool(), r.u64(), r.u64());
+
+/** One operation of a COMPOUND: its number and arguments. */
+interface Op {
+	op: number;
+	args?: (w: XdrWriter) => void;
+}
+const putfh = (fh: Buffer): Op => ({ op: OP.PUTFH, args: (w) => w.opaque(fh) });
+const lookup = (name: string): Op => ({ op: OP.LOOKUP, args: (w) => w.string(name) });
+const getattr = (attrs: number[]): Op => ({ op: OP.GETATTR, args: (w) => bitmap(w, attrs) });
+const GETFH: Op = { op: OP.GETFH };
+const ENTRY_ATTRS = [A_TYPE, A_SIZE, A_TIME_MODIFY];
+
+/** The results of a COMPOUND, read one operation at a time. */
+class Results {
+	private r: XdrReader;
+	private what: string;
+	constructor(r: XdrReader, what: string) {
+		this.r = r;
+		this.what = what;
+	}
+	/** Reads the next result's operation and status: throws NfsError unless it succeeded. */
+	next(op: number): XdrReader {
+		const got = this.r.u32();
+		const st = this.r.u32();
+		if (st !== 0) throw new NfsError(st, this.what);
+		if (got !== op) throw new Error(`NFS: ${this.what}: the server answered operation ${got} for ${op}`);
+		return this.r;
+	}
+}
 
 export interface NfsTarget {
 	server: string;
@@ -350,85 +455,233 @@ export interface NfsTarget {
 	gid: number;
 }
 
+interface Stateid {
+	raw: Buffer; // 16 bytes: seqid and other
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
 export class NfsClient {
 	private rpc: RpcConnection;
 	private auth: AuthSys;
-	root: Buffer;
-	readMax = 65536;
-	writeMax = 65536;
+	private clientid = 0n;
+	private session = Buffer.alloc(16);
+	/** The next sequence id of each slot; a slot is in use while it's in busy. */
+	private slots: number[] = [];
+	private busy = new Set<number>();
+	private waiting: (() => void)[] = [];
+	private owner = Buffer.from(`ledger-${os.hostname()}-${process.pid}-${Math.random().toString(36).slice(2)}`);
+	root: Buffer = Buffer.alloc(0);
+	readMax = 262144;
+	writeMax = 262144;
 
-	private constructor(rpc: RpcConnection, auth: AuthSys, root: Buffer) {
+	private constructor(rpc: RpcConnection, auth: AuthSys) {
 		this.rpc = rpc;
 		this.auth = auth;
-		this.root = root;
 	}
 
-	/** Connects and mounts the export. */
+	/** Connects, starts a session and finds the export. */
 	static async connect(t: NfsTarget): Promise<NfsClient> {
-		const auth = { uid: t.uid, gid: t.gid };
-		const pm = await RpcConnection.open(t.server, portmapPort());
-		let mountPort: number;
-		let nfsPort: number;
+		const rpc = await RpcConnection.open(t.server, nfsPort());
+		const c = new NfsClient(rpc, { uid: t.uid, gid: t.gid });
 		try {
-			const getport = async (prog: number, vers: number) => (await pm.call(PORTMAP, 2, 3, new XdrWriter().u32(prog).u32(vers).u32(6).u32(0).buffer(), null, 15_000)).u32();
-			mountPort = await getport(MOUNT, 3);
-			nfsPort = (await getport(NFS, 3)) || 2049;
-		} finally {
-			pm.close();
-		}
-		if (!mountPort) throw new Error("NFS: the server doesn't offer NFSv3 mounts over TCP (turn on NFSv3 on the NAS)");
-		const mnt = await RpcConnection.open(t.server, mountPort);
-		let root: Buffer;
-		try {
-			const r = await mnt.call(MOUNT, 3, 1, new XdrWriter().string(t.export).buffer(), auth, 15_000);
-			const st = r.u32();
-			if (st !== 0) throw new Error(`NFS: ${MNTERR[st] ?? `the server refused the export (${st})`}`);
-			root = Buffer.from(r.opaque());
-			// UMNT: only bookkeeping on the server; its failure doesn't matter.
-			await mnt.call(MOUNT, 3, 3, new XdrWriter().string(t.export).buffer(), auth, 5_000).catch(() => {});
-		} finally {
-			mnt.close();
-		}
-		const rpc = await RpcConnection.open(t.server, nfsPort);
-		const c = new NfsClient(rpc, auth, root);
-		try {
-			const r = await c.call(19, new XdrWriter().opaque(root).buffer(), "the export");
-			postOpAttr(r);
-			const rtmax = r.u32();
-			r.u32(), r.u32();
-			const wtmax = r.u32();
-			if (rtmax) c.readMax = Math.min(c.readMax, rtmax);
-			if (wtmax) c.writeMax = Math.min(c.writeMax, wtmax);
+			await c.startSession();
+			c.root = await c.exportHandle(t.export);
 		} catch (e) {
-			rpc.close();
+			await c.close();
 			throw e;
 		}
 		return c;
 	}
 
-	close() {
+	/** A COMPOUND without SEQUENCE (session set-up and tear-down). */
+	private async bare(ops: Op[], what: string, timeoutMs = 30_000): Promise<Results> {
+		const w = new XdrWriter().string("").u32(MINOR).u32(ops.length);
+		for (const o of ops) {
+			w.u32(o.op);
+			o.args?.(w);
+		}
+		const r = await this.rpc.call(NFS, 4, 1, w.buffer(), this.auth, timeoutMs);
+		const st = r.u32();
+		r.string(); // tag
+		r.u32(); // number of results
+		// A failed COMPOUND still carries the results up to the failing operation: Results.next reports it.
+		if (st === 10021) throw new NfsError(st, what);
+		return new Results(r, what);
+	}
+
+	private async startSession(): Promise<void> {
+		const verifier = Buffer.alloc(8);
+		verifier.writeDoubleBE(Date.now());
+		let res = await this.bare(
+			[
+				{
+					op: OP.EXCHANGE_ID,
+					args: (w) =>
+						w
+							.fixed(verifier)
+							.opaque(this.owner)
+							.u32(0x00010000) // EXCHGID4_FLAG_USE_NON_PNFS
+							.u32(0) // SP4_NONE
+							.u32(0), // no implementation id
+				},
+			],
+			"connecting",
+		);
+		let r = res.next(OP.EXCHANGE_ID);
+		this.clientid = r.u64n();
+		const seq = r.u32();
+		const channel = (w: XdrWriter, size: number, ops: number, reqs: number) => w.u32(0).u32(size).u32(size).u32(0).u32(ops).u32(reqs).u32(0);
+		res = await this.bare(
+			[
+				{
+					op: OP.CREATE_SESSION,
+					args: (w) => {
+						w.u64(this.clientid).u32(seq).u32(0);
+						channel(w, 1_049_600, 16, 8); // fore channel
+						channel(w, 8192, 2, 1); // back channel (unused: no callbacks asked for)
+						w.u32(0x40000000).u32(1).u32(0); // callback program; AUTH_NONE
+					},
+				},
+			],
+			"starting a session",
+		);
+		r = res.next(OP.CREATE_SESSION);
+		this.session = Buffer.from(r.fixed(16));
+		r.u32(); // sequence
+		r.u32(); // flags
+		r.u32(); // header padding
+		const maxReq = r.u32();
+		const maxResp = r.u32();
+		r.u32(); // cached
+		r.u32(); // max operations
+		const slots = Math.max(1, Math.min(8, r.u32()));
+		this.slots = Array.from({ length: slots }, () => 1);
+		// Room for the COMPOUND around the data.
+		this.writeMax = Math.max(1024, Math.min(this.writeMax, maxReq - 1024));
+		this.readMax = Math.max(1024, Math.min(this.readMax, maxResp - 1024));
+		try {
+			(await this.compound([{ op: OP.RECLAIM_COMPLETE, args: (w) => w.bool(false) }], "starting a session")).next(OP.RECLAIM_COMPLETE);
+		} catch (e) {
+			// NFS4ERR_COMPLETE_ALREADY
+			if (!(e instanceof NfsError && e.status === 10054)) throw e;
+		}
+	}
+
+	private async takeSlot(): Promise<number> {
+		for (;;) {
+			const free = this.slots.findIndex((_, i) => !this.busy.has(i));
+			if (free >= 0) {
+				this.busy.add(free);
+				return free;
+			}
+			await new Promise<void>((res) => this.waiting.push(res));
+		}
+	}
+
+	private giveSlot(i: number) {
+		this.busy.delete(i);
+		this.waiting.shift()?.();
+	}
+
+	/** A COMPOUND in the session: SEQUENCE, then ops. Retries while the server says it's busy. */
+	private async compound(ops: Op[], what: string): Promise<Results> {
+		for (let attempt = 0; ; attempt++) {
+			const slot = await this.takeSlot();
+			let res: Results;
+			try {
+				const seq: Op = {
+					op: OP.SEQUENCE,
+					args: (w) =>
+						w
+							.fixed(this.session)
+							.u32(this.slots[slot]!)
+							.u32(slot)
+							.u32(this.slots.length - 1)
+							.bool(false),
+				};
+				res = await this.bare([seq, ...ops], what, 60_000);
+				try {
+					const r = res.next(OP.SEQUENCE);
+					r.fixed(16); // session
+					r.u32(), r.u32(), r.u32(), r.u32(), r.u32(); // sequence, slot, highest and target slots, status flags
+				} catch (e) {
+					if (e instanceof NfsError && e.status === 10008 && attempt < 30) {
+						await sleep(500);
+						continue;
+					}
+					throw e;
+				}
+				this.slots[slot]! += 1;
+			} finally {
+				this.giveSlot(slot);
+			}
+			return res;
+		}
+	}
+
+	/** Runs ops and reads their results with read; retries while the server says it's busy or restarting. */
+	private async run<T>(ops: Op[], what: string, read: (res: Results) => T): Promise<T> {
+		for (let attempt = 0; ; attempt++) {
+			const res = await this.compound(ops, what);
+			try {
+				return read(res);
+			} catch (e) {
+				if (e instanceof NfsError && (e.status === 10008 || e.status === 10013) && attempt < 60) {
+					await sleep(1000);
+					continue;
+				}
+				throw e;
+			}
+		}
+	}
+
+	async close(): Promise<void> {
+		if (this.slots.length) {
+			const quick = async (ops: Op[]) => {
+				const w = new XdrWriter().string("").u32(MINOR).u32(ops.length);
+				for (const o of ops) (w.u32(o.op), o.args?.(w));
+				await this.rpc.call(NFS, 4, 1, w.buffer(), this.auth, 3_000).catch(() => {});
+			};
+			await quick([{ op: OP.DESTROY_SESSION, args: (w) => w.fixed(this.session) }]);
+			await quick([{ op: OP.DESTROY_CLIENTID, args: (w) => w.u64(this.clientid) }]);
+			this.slots = [];
+		}
 		this.rpc.close();
 	}
 
-	/** Makes an NFS call; returns the reader after a status of NFS3_OK, throws NfsError otherwise. */
-	private async call(proc: number, args: Buffer, what: string): Promise<XdrReader> {
-		const r = await this.rpc.call(NFS, 3, proc, args, this.auth);
-		const st = r.u32();
-		if (st !== 0) throw new NfsError(st, what);
-		return r;
+	/** The export's file handle: LOOKUP each part of its path from the server's root. */
+	private async exportHandle(exp: string): Promise<Buffer> {
+		const parts = exp.split("/").filter(Boolean);
+		try {
+			return await this.run([{ op: OP.PUTROOTFH }, ...parts.map(lookup), GETFH], "the export", (res) => {
+				res.next(OP.PUTROOTFH);
+				for (let i = 0; i < parts.length; i++) res.next(OP.LOOKUP);
+				return Buffer.from(res.next(OP.GETFH).opaque());
+			});
+		} catch (e) {
+			if (e instanceof NfsError && e.status === 2) throw new Error(`NFS: there is no export ${exp} on the server, or it isn't shared with this computer (check the export's allowed hosts/networks)`);
+			throw e;
+		}
 	}
 
 	async getattr(fh: Buffer): Promise<NfsAttr> {
-		return readFattr(await this.call(1, new XdrWriter().opaque(fh).buffer(), "reading attributes"));
+		return this.run([putfh(fh), getattr(ENTRY_ATTRS)], "reading attributes", (res) => {
+			res.next(OP.PUTFH);
+			return readFattr(res.next(OP.GETATTR));
+		});
 	}
 
 	/** The file handle and attributes of name in dir, or null if there's none. */
 	async lookup(dir: Buffer, name: string): Promise<NfsEntry | null> {
 		try {
-			const r = await this.call(3, dirop(new XdrWriter(), dir, name).buffer(), name);
-			const fh = Buffer.from(r.opaque());
-			const attr = postOpAttr(r) ?? (await this.getattr(fh));
-			return { name, fh, attr };
+			return await this.run([putfh(dir), lookup(name), GETFH, getattr(ENTRY_ATTRS)], name, (res) => {
+				res.next(OP.PUTFH);
+				res.next(OP.LOOKUP);
+				const fh = Buffer.from(res.next(OP.GETFH).opaque());
+				const a = readFattr(res.next(OP.GETATTR));
+				return { name, fh, attr: { type: a.type, size: a.size, mtime: a.mtime } };
+			});
 		} catch (e) {
 			if (e instanceof NfsError && e.status === 2) return null;
 			throw e;
@@ -437,30 +690,39 @@ export class NfsClient {
 
 	async mkdir(dir: Buffer, name: string): Promise<Buffer> {
 		try {
-			const r = await this.call(9, sattrMode(dirop(new XdrWriter(), dir, name), 0o755).buffer(), `creating ${name}`);
-			if (r.bool()) return Buffer.from(r.opaque());
+			return await this.run(
+				[putfh(dir), { op: OP.CREATE, args: (w) => setAttrs(w.u32(NF4DIR).string(name), 0o755) }, GETFH],
+				`creating ${name}`,
+				(res) => {
+					res.next(OP.PUTFH);
+					const r = res.next(OP.CREATE);
+					skipChangeInfo(r);
+					readBitmap(r);
+					return Buffer.from(res.next(OP.GETFH).opaque());
+				},
+			);
 		} catch (e) {
 			if (!(e instanceof NfsError && e.status === 17)) throw e;
 		}
 		const e = await this.lookup(dir, name);
 		if (!e) throw new Error(`NFS: ${name} could not be created`);
-		if (e.attr.type !== NF3DIR) throw new Error(`NFS: ${name} exists and is not a folder`);
+		if (e.attr.type !== NF4DIR) throw new Error(`NFS: ${name} exists and is not a folder`);
 		return e.fh;
 	}
 
-	/** Walks (creating as needed) a path of folders from the export's root. */
+	/** Walks (creating as needed) a path of folders from the export. */
 	async mkdirp(rel: string): Promise<Buffer> {
 		let fh = this.root;
 		for (const part of rel.split("/").filter(Boolean)) fh = await this.mkdir(fh, part);
 		return fh;
 	}
 
-	/** Walks a path of folders from the export's root without creating any; null when one is missing. */
+	/** Walks a path of folders from the export without creating any; null when one is missing. */
 	async walk(rel: string): Promise<Buffer | null> {
 		let fh = this.root;
 		for (const part of rel.split("/").filter(Boolean)) {
 			const e = await this.lookup(fh, part);
-			if (!e || e.attr.type !== NF3DIR) return null;
+			if (!e || e.attr.type !== NF4DIR) return null;
 			fh = e.fh;
 		}
 		return fh;
@@ -471,104 +733,152 @@ export class NfsClient {
 		let cookie = 0n;
 		let verf = Buffer.alloc(8);
 		for (;;) {
-			const w = new XdrWriter().opaque(dir).u64(cookie).fixed(verf).u32(8192).u32(65536);
-			const r = await this.call(17, w.buffer(), "listing a folder");
-			postOpAttr(r);
-			verf = Buffer.from(r.fixed(8));
-			const missing: NfsEntry[] = [];
-			while (r.bool()) {
-				r.u64(); // fileid
-				const name = r.string();
-				const c = r.u64();
-				cookie = BigInt(c);
-				const attr = postOpAttr(r);
-				const fh = r.bool() ? Buffer.from(r.opaque()) : null;
-				if (name === "." || name === "..") continue;
-				if (fh && attr) out.push({ name, fh, attr });
-				else missing.push({ name, fh: fh ?? Buffer.alloc(0), attr: attr ?? { type: 0, mode: 0, size: 0, mtime: 0 } });
-			}
-			const eof = r.bool();
-			for (const m of missing) {
-				const e = await this.lookup(dir, m.name);
-				if (e) out.push(e);
-			}
+			const op: Op = { op: OP.READDIR, args: (w) => bitmap(w.u64(cookie).fixed(verf).u32(16384).u32(65536), [...ENTRY_ATTRS, A_FILEHANDLE]) };
+			const eof = await this.run([putfh(dir), op], "listing a folder", (res) => {
+				res.next(OP.PUTFH);
+				const r = res.next(OP.READDIR);
+				verf = Buffer.from(r.fixed(8));
+				while (r.bool()) {
+					cookie = r.u64n();
+					const name = r.string();
+					const a = readFattr(r);
+					if (a.fh) out.push({ name, fh: a.fh, attr: { type: a.type, size: a.size, mtime: a.mtime } });
+				}
+				return r.bool();
+			});
 			if (eof) return out;
 		}
 	}
 
 	async remove(dir: Buffer, name: string): Promise<void> {
-		await this.call(12, dirop(new XdrWriter(), dir, name).buffer(), `deleting ${name}`);
+		await this.run([putfh(dir), { op: OP.REMOVE, args: (w) => w.string(name) }], `deleting ${name}`, (res) => {
+			res.next(OP.PUTFH);
+			res.next(OP.REMOVE);
+		});
 	}
 
 	/** Deletes a file or a folder and everything in it; nothing if it isn't there. */
 	async removeTree(dir: Buffer, name: string, depth = 0): Promise<void> {
 		const e = await this.lookup(dir, name);
 		if (!e) return;
-		if (e.attr.type === NF3DIR && depth < 20) {
-			for (const c of await this.readdir(e.fh)) await this.removeTree(e.fh, c.name, depth + 1);
-			await this.call(13, dirop(new XdrWriter(), dir, name).buffer(), `deleting ${name}`);
-		} else await this.remove(dir, name);
+		if (e.attr.type === NF4DIR && depth < 20) for (const c of await this.readdir(e.fh)) await this.removeTree(e.fh, c.name, depth + 1);
+		await this.remove(dir, name);
 	}
 
 	async rename(fromDir: Buffer, from: string, toDir: Buffer, to: string): Promise<void> {
-		await this.call(14, dirop(dirop(new XdrWriter(), fromDir, from), toDir, to).buffer(), `renaming ${from}`);
+		await this.run([putfh(fromDir), { op: OP.SAVEFH }, putfh(toDir), { op: OP.RENAME, args: (w) => w.string(from).string(to) }], `renaming ${from}`, (res) => {
+			res.next(OP.PUTFH);
+			res.next(OP.SAVEFH);
+			res.next(OP.PUTFH);
+			res.next(OP.RENAME);
+		});
 	}
 
-	/** Free bytes for this user (FSSTAT abytes). */
-	async freeBytes(fh: Buffer = this.root): Promise<number> {
-		const r = await this.call(18, new XdrWriter().opaque(fh).buffer(), "reading free space");
-		postOpAttr(r);
-		r.u64(), r.u64();
-		return r.u64();
+	/** Free bytes for this user (space_avail). */
+	async freeBytes(fh: Buffer = this.root): Promise<number | null> {
+		return this.run([putfh(fh), getattr([A_SPACE_AVAIL])], "reading free space", (res) => {
+			res.next(OP.PUTFH);
+			return readFattr(res.next(OP.GETATTR)).avail ?? null;
+		});
+	}
+
+	/** OPEN args: share access (no delegation wanted), the open owner, then how. */
+	private openArgs(w: XdrWriter, access: number): XdrWriter {
+		return w
+			.u32(0) // seqid (unused in 4.1+)
+			.u32(access | 0x0400) // OPEN4_SHARE_ACCESS_WANT_NO_DELEG
+			.u32(0) // deny none
+			.u64(this.clientid)
+			.opaque(this.owner);
+	}
+
+	private readOpen(r: XdrReader): Stateid {
+		const raw = Buffer.from(r.fixed(16));
+		skipChangeInfo(r);
+		r.u32(); // rflags
+		readBitmap(r); // attrset
+		const deleg = r.u32();
+		if (deleg === 3) {
+			// OPEN_DELEGATE_NONE_EXT: why, and for contention/resource whether it may come later.
+			const why = r.u32();
+			if (why === 1 || why === 2) r.bool();
+		}
+		// Read and write delegations aren't asked for (WANT_NO_DELEG), and without a back channel aren't given.
+		return { raw };
+	}
+
+	private async closeFile(fh: Buffer, sid: Stateid, what: string) {
+		await this.run([putfh(fh), { op: OP.CLOSE, args: (w) => w.u32(0).fixed(sid.raw) }], what, (res) => {
+			res.next(OP.PUTFH);
+			res.next(OP.CLOSE);
+		}).catch(() => {});
 	}
 
 	/** Copies a local file to name in dir (replacing one that's there). */
 	async upload(dir: Buffer, name: string, src: string): Promise<void> {
-		// UNCHECKED, mode 0644 and size 0, so a file that's already there is emptied.
-		const args = dirop(new XdrWriter(), dir, name).u32(0).bool(true).u32(0o644).bool(false).bool(false).bool(true).u64(0).u32(0).u32(0).buffer();
-		const r = await this.call(8, args, `creating ${name}`);
-		const fh = r.bool() ? Buffer.from(r.opaque()) : (await this.lookup(dir, name))?.fh;
-		if (!fh) throw new Error(`NFS: ${name} could not be created`);
-		let verf: Buffer | null = null;
-		let offset = 0;
-		const inflight = new Set<Promise<void>>();
-		let failed: Error | null = null;
-		const stream = createReadStream(src, { highWaterMark: this.writeMax });
-		for await (const chunk of stream as AsyncIterable<Buffer>) {
-			if (failed) break;
-			const at = offset;
-			offset += chunk.length;
-			const p = this.writeChunk(fh, at, chunk, name)
-				.then((v) => {
-					if (verf && !verf.equals(v)) failed ??= new Error("NFS: the server restarted during the backup; run it again");
-					verf ??= v;
-				})
-				.catch((e: Error) => {
-					failed ??= e;
-				})
-				.finally(() => inflight.delete(p));
-			inflight.add(p);
-			if (inflight.size >= 8) await Promise.race(inflight);
+		const open: Op = {
+			op: OP.OPEN,
+			args: (w) => {
+				this.openArgs(w, 2); // write
+				w.u32(1).u32(0); // OPEN4_CREATE, UNCHECKED4
+				setAttrs(w, 0o644, 0); // emptied if it's there
+				w.u32(0).string(name); // CLAIM_NULL
+			},
+		};
+		const { sid, fh } = await this.run([putfh(dir), open, GETFH], `creating ${name}`, (res) => {
+			res.next(OP.PUTFH);
+			const sid = this.readOpen(res.next(OP.OPEN));
+			return { sid, fh: Buffer.from(res.next(OP.GETFH).opaque()) };
+		});
+		try {
+			let verf: Buffer | null = null;
+			let offset = 0;
+			const inflight = new Set<Promise<void>>();
+			let failed: Error | null = null;
+			const stream = createReadStream(src, { highWaterMark: this.writeMax });
+			for await (const chunk of stream as AsyncIterable<Buffer>) {
+				if (failed) break;
+				const at = offset;
+				offset += chunk.length;
+				const p = this.writeChunk(fh, sid, at, chunk, name)
+					.then((v) => {
+						if (verf && !verf.equals(v)) failed ??= new Error("NFS: the server restarted during the backup; run it again");
+						verf ??= v;
+					})
+					.catch((e: Error) => {
+						failed ??= e;
+					})
+					.finally(() => inflight.delete(p));
+				inflight.add(p);
+				if (inflight.size >= this.slots.length) await Promise.race(inflight);
+			}
+			stream.destroy();
+			await Promise.all(inflight);
+			if (failed) throw failed;
+			const cv = await this.run([putfh(fh), { op: OP.COMMIT, args: (w) => w.u64(0).u32(0) }], `saving ${name}`, (res) => {
+				res.next(OP.PUTFH);
+				return Buffer.from(res.next(OP.COMMIT).fixed(8));
+			});
+			if (verf && !(verf as Buffer).equals(cv)) throw new Error("NFS: the server restarted during the backup; run it again");
+		} finally {
+			await this.closeFile(fh, sid, `closing ${name}`);
 		}
-		stream.destroy();
-		await Promise.all(inflight);
-		if (failed) throw failed;
-		const c = await this.call(21, new XdrWriter().opaque(fh).u64(0).u32(0).buffer(), `saving ${name}`);
-		skipWcc(c);
-		const cv = c.fixed(8);
-		if (verf && !(verf as Buffer).equals(cv)) throw new Error("NFS: the server restarted during the backup; run it again");
 	}
 
-	private async writeChunk(fh: Buffer, offset: number, data: Buffer, name: string): Promise<Buffer> {
+	private async writeChunk(fh: Buffer, sid: Stateid, offset: number, data: Buffer, name: string): Promise<Buffer> {
 		let done = 0;
 		let verf = Buffer.alloc(8);
 		while (done < data.length) {
 			const part = data.subarray(done);
-			const r = await this.call(7, new XdrWriter().opaque(fh).u64(offset + done).u32(part.length).u32(0).opaque(part).buffer(), `writing ${name}`);
-			skipWcc(r);
-			const n = r.u32();
-			r.u32(); // committed
-			verf = Buffer.from(r.fixed(8));
+			const at = offset + done;
+			const n = await this.run([putfh(fh), { op: OP.WRITE, args: (w) => w.fixed(sid.raw).u64(at).u32(0).opaque(part) }], `writing ${name}`, (res) => {
+				res.next(OP.PUTFH);
+				const r = res.next(OP.WRITE);
+				const n = r.u32();
+				r.u32(); // committed
+				verf = Buffer.from(r.fixed(8));
+				return n;
+			});
 			if (n === 0) throw new Error(`NFS: writing ${name}: the server wrote nothing`);
 			done += n;
 		}
@@ -577,6 +887,18 @@ export class NfsClient {
 
 	/** Copies a file on the export to a local file. */
 	async download(fh: Buffer, dest: string, name: string): Promise<void> {
+		const open: Op = {
+			op: OP.OPEN,
+			args: (w) => {
+				this.openArgs(w, 1); // read
+				w.u32(0); // OPEN4_NOCREATE
+				w.u32(4); // CLAIM_FH: the current file handle
+			},
+		};
+		const sid = await this.run([putfh(fh), open], `opening ${name}`, (res) => {
+			res.next(OP.PUTFH);
+			return this.readOpen(res.next(OP.OPEN));
+		});
 		const out = createWriteStream(dest, { mode: 0o600 });
 		const done = new Promise<void>((resolve, reject) => {
 			out.on("finish", resolve);
@@ -585,23 +907,26 @@ export class NfsClient {
 		try {
 			let offset = 0;
 			for (;;) {
-				const r = await this.call(6, new XdrWriter().opaque(fh).u64(offset).u32(this.readMax).buffer(), `reading ${name}`);
-				postOpAttr(r);
-				r.u32(); // count
-				const eof = r.bool();
-				const data = r.opaque();
+				const at = offset;
+				const { eof, data } = await this.run([putfh(fh), { op: OP.READ, args: (w) => w.fixed(sid.raw).u64(at).u32(this.readMax) }], `reading ${name}`, (res) => {
+					res.next(OP.PUTFH);
+					const r = res.next(OP.READ);
+					const eof = r.bool();
+					return { eof, data: Buffer.from(r.opaque()) };
+				});
 				if (data.length && !out.write(data)) await new Promise<void>((res) => out.once("drain", () => res()));
 				offset += data.length;
 				if (eof || data.length === 0) break;
 			}
 		} finally {
 			out.end();
+			await this.closeFile(fh, sid, `closing ${name}`);
 		}
 		await done;
 	}
 }
 
-export { NF3DIR, NF3REG };
+export { NF4DIR, NF4REG };
 
 /** Runs fn with a connected client, closing it afterwards. */
 export async function withNfs<T>(t: NfsTarget, fn: (c: NfsClient) => Promise<T>): Promise<T> {
@@ -609,6 +934,6 @@ export async function withNfs<T>(t: NfsTarget, fn: (c: NfsClient) => Promise<T>)
 	try {
 		return await fn(c);
 	} finally {
-		c.close();
+		await c.close();
 	}
 }

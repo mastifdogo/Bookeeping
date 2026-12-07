@@ -1,6 +1,6 @@
 // Database backups to a network share (SMB/CIFS: TrueNAS, Synology, Windows,
 // Samba, ... reached with smbclient; an NFS export, reached with Ledger's own
-// NFSv3 client in nfs.ts; or any folder mounted into the container), to
+// NFSv4.2 client in nfs.ts; or any folder mounted into the container), to
 // Google Drive, or both, on a schedule set in the app.
 //
 //   ledger backup run            back up now (ledger-backup.service; the updater
@@ -26,7 +26,7 @@ import { listTree } from "./module-storage.ts";
 import { closeLedgerNotice, postLedgerNotice } from "./dashboard.ts";
 import { ConflictError, ValidationError } from "./errors.ts";
 import { log } from "./log.ts";
-import { NF3DIR, NF3REG, NfsClient, withNfs } from "./nfs.ts";
+import { NF4DIR, NF4REG, NfsClient, withNfs } from "./nfs.ts";
 import { dueSlot, isTimeZone, nextScheduledTime, readSmallFile, writeFileAtomic } from "./update.ts";
 
 export const CONFIG_FILE = "config.json";
@@ -772,7 +772,7 @@ async function copyToFolder(folder: string, items: BackupItem[], t: ShareTarget,
 	return `Saved ${folder} to ${t.path}${removed ? `; removed ${removed} older than ${t.keep_days} days` : ""}.`;
 }
 
-// An NFS export, through Ledger's own NFSv3 client.
+// An NFS export, through Ledger's own NFSv4.2 client.
 
 /**
  * Whether a change of share settings points at another place on an NFS
@@ -812,7 +812,7 @@ async function testNfs(t: ShareTarget, workDir: string): Promise<{ ok: boolean; 
 async function nfsTreeSize(c: NfsClient, fh: Buffer, depth = 0): Promise<number> {
 	let size = 0;
 	for (const e of await c.readdir(fh)) {
-		if (e.attr.type === NF3DIR) size += depth < 5 ? await nfsTreeSize(c, e.fh, depth + 1) : 0;
+		if (e.attr.type === NF4DIR) size += depth < 5 ? await nfsTreeSize(c, e.fh, depth + 1) : 0;
 		else size += e.attr.size;
 	}
 	return size;
@@ -824,8 +824,8 @@ async function listNfsDumps(t: ShareTarget, limit: number): Promise<BackupEntry[
 		if (!dir) return [];
 		const out: BackupEntry[] = [];
 		for (const e of await c.readdir(dir)) {
-			if (e.attr.type === NF3DIR && FOLDER_RE.test(e.name)) out.push({ name: e.name, size_bytes: 0, modified_at: new Date(e.attr.mtime).toISOString() });
-			else if (e.attr.type === NF3REG && DUMP_RE.test(e.name) && e.name.endsWith(".dump")) out.push({ name: e.name, size_bytes: e.attr.size, modified_at: new Date(e.attr.mtime).toISOString() });
+			if (e.attr.type === NF4DIR && FOLDER_RE.test(e.name)) out.push({ name: e.name, size_bytes: 0, modified_at: new Date(e.attr.mtime).toISOString() });
+			else if (e.attr.type === NF4REG && DUMP_RE.test(e.name) && e.name.endsWith(".dump")) out.push({ name: e.name, size_bytes: e.attr.size, modified_at: new Date(e.attr.mtime).toISOString() });
 		}
 		const list = newestFirst(out).slice(0, limit);
 		for (const b of list) {
@@ -841,14 +841,14 @@ async function fetchNfsBackup(t: ShareTarget, name: string, dest: string): Promi
 	await withNfs(nfsTarget(t), async (c) => {
 		const dir = await c.walk(t.directory);
 		const top = dir ? await c.lookup(dir, name) : null;
-		if (!top || top.attr.type !== NF3DIR) throw new Error(`${name} is no longer on ${shareLabel(t)}`);
+		if (!top || top.attr.type !== NF4DIR) throw new Error(`${name} is no longer on ${shareLabel(t)}`);
 		const walk = async (fh: Buffer, local: string, depth: number): Promise<void> => {
 			await fsp.mkdir(local, { recursive: true, mode: 0o700 });
 			for (const e of await c.readdir(fh)) {
 				if (!SAFE_NAME.test(e.name)) continue;
-				if (e.attr.type === NF3DIR) {
+				if (e.attr.type === NF4DIR) {
 					if (depth < 10) await walk(e.fh, path.join(local, e.name), depth + 1);
-				} else if (e.attr.type === NF3REG) await c.download(e.fh, path.join(local, e.name), e.name);
+				} else if (e.attr.type === NF4REG) await c.download(e.fh, path.join(local, e.name), e.name);
 			}
 		};
 		await walk(top.fh, dest, 0);
@@ -878,7 +878,7 @@ async function copyToNfs(folder: string, items: BackupItem[], t: ShareTarget, no
 		let removed = 0;
 		for (const e of await c.readdir(dir)) {
 			if (e.name === folder) continue;
-			const at = e.attr.type === NF3DIR ? folderTime(e.name) : DUMP_RE.test(e.name) ? dumpTime(e.name) : null;
+			const at = e.attr.type === NF4DIR ? folderTime(e.name) : DUMP_RE.test(e.name) ? dumpTime(e.name) : null;
 			if (at !== null && now - at > t.keep_days * 86_400_000) {
 				await c.removeTree(dir, e.name);
 				if (isBackupFolder(e.name)) removed++;

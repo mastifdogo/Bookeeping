@@ -396,7 +396,7 @@
 			</div>
 			<p class="muted small">
 				Shown as <code>{form.share.server || 'server'}:{form.share.share || '/export'}{form.share.directory ? '/' + form.share.directory : ''}</code>.
-				Ledger connects over NFSv3 itself (nothing is mounted, so it works in unprivileged containers). NFS has no password: the
+				Ledger connects over NFSv4.2 itself (TCP port 2049) (nothing is mounted, so it works in unprivileged containers). NFS has no password: the
 				files are written as the user and group ids above.
 			</p>
 			{#if !info.can_change_folder}
@@ -405,7 +405,7 @@
 			<details>
 				<summary class="small">Setting up the export (TrueNAS and others)</summary>
 				<ol class="small">
-					<li>Turn on NFSv3 for the NFS service (TrueNAS: <strong>System → Services → NFS</strong>, enable NFSv3).</li>
+					<li>Turn on NFSv4 for the NFS service (TrueNAS: <strong>System → Services → NFS</strong>, enable NFSv4). Ledger needs NFS 4.2.</li>
 					<li>
 						Allow connections from ordinary ports: TrueNAS <strong>Allow non-root mount</strong> in the NFS service, or the
 						<code>insecure</code> option in <code>/etc/exports</code> elsewhere.

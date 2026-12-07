@@ -173,7 +173,7 @@ backend/src/reconcile.ts  Reconciling accounts against statements
 backend/src/bills.ts      Bills: entered, changed, paid (in parts) and voided
 backend/src/statement-reading.ts  A statement is read (from what was already extracted, else by the AI); its lines are matched to the books
 backend/src/backup.ts     `ledger backup run`: dumps to an SMB share, an NFS export and/or Google Drive
-backend/src/nfs.ts        A small NFSv3 client (no mount needed) for backups to an NFS export
+backend/src/nfs.ts        A small NFSv4.2 client (no mount needed) for backups to an NFS export
 backend/src/restore.ts    Settings → Backups → Restore (per organization): the app's part and root's (`ledger update run`)
 backend/src/module-settings.ts  Module settings declared in ledger-module.json
 backend/src/cli.ts        `ledger user add|role|passwd|disable|enable|list`
