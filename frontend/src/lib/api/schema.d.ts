@@ -3688,28 +3688,28 @@ export interface components {
             /** @example America/Toronto */
             timezone: string;
         };
-        /** @description A network share (SMB/CIFS) for backups */
+        /** @description A network share (SMB/CIFS or NFS) for backups */
         ShareTarget: {
             enabled: boolean;
             /**
-             * @description smb: Ledger connects to the share itself; folder: a directory already mounted into the container
+             * @description smb: Ledger connects to the SMB share itself; nfs: Ledger connects to the NFS export itself (NFSv3); folder: a directory already mounted into the container
              * @enum {string}
              */
-            mode: "smb" | "folder";
+            mode: "smb" | "nfs" | "folder";
             /** @description folder: directory inside the container (under /app/csv_data or /mnt) */
             path: string;
             /**
-             * @description smb: server name or IP address
+             * @description smb, nfs: server name or IP address
              * @example truenas.local
              */
             server: string;
             /**
-             * @description smb: the share's name
+             * @description smb: the share's name; nfs: the export's path, e.g. /mnt/tank/backups
              * @example backups
              */
             share: string;
             /**
-             * @description smb: folder inside the share (created if missing)
+             * @description smb, nfs: folder inside the share (created if missing)
              * @example ledger
              */
             directory: string;
@@ -3717,12 +3717,22 @@ export interface components {
             has_password: boolean;
             /** @description Workgroup or Windows domain, if needed */
             domain: string;
+            /**
+             * @description nfs: the user id Ledger writes as (AUTH_SYS)
+             * @example 990
+             */
+            uid: number;
+            /**
+             * @description nfs: the group id Ledger writes as (AUTH_SYS)
+             * @example 990
+             */
+            gid: number;
             keep_days: number;
         };
         ShareTargetChange: {
             enabled?: boolean;
             /** @enum {string} */
-            mode?: "smb" | "folder";
+            mode?: "smb" | "nfs" | "folder";
             path?: string;
             server?: string;
             share?: string;
@@ -3731,6 +3741,8 @@ export interface components {
             /** @description Omitted or null keeps the saved one; "" clears it */
             password?: string | null;
             domain?: string;
+            uid?: number;
+            gid?: number;
             keep_days?: number;
         };
         BackupConfigChange: {

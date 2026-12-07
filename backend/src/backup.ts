@@ -1,6 +1,7 @@
 // Database backups to a network share (SMB/CIFS: TrueNAS, Synology, Windows,
-// Samba, ... reached with smbclient, or any folder mounted into the
-// container), to Google Drive, or both, on a schedule set in the app.
+// Samba, ... reached with smbclient; an NFS export, reached with Ledger's own
+// NFSv3 client in nfs.ts; or any folder mounted into the container), to
+// Google Drive, or both, on a schedule set in the app.
 //
 //   ledger backup run            back up now (ledger-backup.service; the updater
 //                                runs it before installing a release)
@@ -25,6 +26,7 @@ import { listTree } from "./module-storage.ts";
 import { closeLedgerNotice, postLedgerNotice } from "./dashboard.ts";
 import { ConflictError, ValidationError } from "./errors.ts";
 import { log } from "./log.ts";
+import { NF3DIR, NF3REG, NfsClient, withNfs } from "./nfs.ts";
 import { dueSlot, isTimeZone, nextScheduledTime, readSmallFile, writeFileAtomic } from "./update.ts";
 
 export const CONFIG_FILE = "config.json";
@@ -45,11 +47,17 @@ export interface BackupSchedule {
 
 export interface ShareTarget {
 	enabled: boolean;
-	/** "smb": Ledger connects to the SMB share itself; "folder": a directory already mounted into the container. */
-	mode: "smb" | "folder";
+	/**
+	 * "smb": Ledger connects to the SMB share itself; "nfs": Ledger connects to
+	 * the NFS export itself; "folder": a directory already mounted into the container.
+	 */
+	mode: "smb" | "nfs" | "folder";
 	/** folder: the directory inside the container. */
 	path: string;
-	/** smb: the server's name or IP address, the share's name and a folder inside it. */
+	/**
+	 * smb and nfs: the server's name or IP address, the share's name (nfs: the
+	 * export's path, e.g. /mnt/tank/backups) and a folder inside it.
+	 */
 	server: string;
 	share: string;
 	directory: string;
@@ -57,6 +65,9 @@ export interface ShareTarget {
 	password: string;
 	/** smb: the workgroup or Windows domain ("" for none). */
 	domain: string;
+	/** nfs: the user and group ids Ledger sends (AUTH_SYS); a Mapall user on the NAS overrides them. */
+	uid: number;
+	gid: number;
 	/** Dumps older than this many days are deleted. */
 	keep_days: number;
 }
@@ -184,6 +195,8 @@ export function defaultConfig(env: NodeJS.ProcessEnv = process.env): BackupConfi
 			username: "",
 			password: "",
 			domain: "",
+			uid: 990,
+			gid: 990,
 			keep_days: Number.isInteger(keep) && keep >= 1 && keep <= 3650 ? keep : 30,
 		},
 		google: { enabled: false, client_id: "", client_secret: "", refresh_token: "", folder_id: "", account: "", keep_count: 30 },
@@ -324,7 +337,7 @@ export function applyConfigChange(c: BackupConfig, v: unknown): BackupConfig {
 		next.schedule = { enabled: s.enabled as boolean, days: [...((days as number[]) ?? [])].sort((a, b) => a - b), time: s.time as string, timezone: s.timezone as string };
 	}
 
-	const t = obj("share", ["enabled", "mode", "path", "server", "share", "directory", "username", "password", "domain", "keep_days"]);
+	const t = obj("share", ["enabled", "mode", "path", "server", "share", "directory", "username", "password", "domain", "uid", "gid", "keep_days"]);
 	if (t) next.share = checkShare(t, c.share, err);
 
 	const g = obj("google", ["enabled", "client_id", "client_secret", "keep_count"]);
@@ -365,19 +378,29 @@ export function checkShare(t: Record<string, unknown>, cur: ShareTarget, err: Va
 	const str = (k: string) => (typeof t[k] === "string" ? (t[k] as string).trim() : t[k] === undefined ? "" : (err.add(`share.${k}`, "must be text"), ""));
 	if (typeof t.enabled !== "boolean") err.add("share.enabled", "must be true or false");
 	const mode = t.mode === undefined ? "smb" : t.mode;
-	if (mode !== "smb" && mode !== "folder") err.add("share.mode", "must be smb or folder");
+	if (mode !== "smb" && mode !== "nfs" && mode !== "folder") err.add("share.mode", "must be smb, nfs or folder");
 	if (!Number.isInteger(t.keep_days) || (t.keep_days as number) < 1 || (t.keep_days as number) > 3650) err.add("share.keep_days", "must be 1 to 3650 days");
 	const server = str("server").replace(/^\\\\|^smb:\/\//, "").replace(/\/+$/, "");
-	const share = str("share").replace(/^\/+|\/+$/g, "");
+	const share = mode === "nfs" ? str("share").replace(/(.)\/+$/, "$1") : str("share").replace(/^\/+|\/+$/g, "");
 	const directory = str("directory").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
 	const username = str("username");
 	const domain = str("domain");
 	let path_ = cur.path;
 	if (mode === "folder") path_ = typeof t.path === "string" ? checkSharePath(t.path, err) : (err.add("share.path", "is required"), "");
-	if (mode === "smb") {
+	if (mode === "smb" || mode === "nfs") {
 		if (!/^[A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?$|^\[[0-9A-Fa-f:]+\]$/.test(server)) err.add("share.server", "must be a server name or IP address, e.g. truenas.local or 192.168.1.20");
-		if (!SMB_NAME.test(share)) err.add("share.share", "must be the share's name, e.g. backups");
+		if (mode === "smb" && !SMB_NAME.test(share)) err.add("share.share", "must be the share's name, e.g. backups");
+		if (mode === "nfs" && (!share.startsWith("/") || share.length > 1000 || /[\x00-\x1f]/.test(share))) err.add("share.share", "must be the export's path, e.g. /mnt/tank/backups");
 		if (directory !== "" && (directory.length > 200 || !directory.split("/").every((d) => SMB_NAME.test(d) && d !== "." && d !== ".."))) err.add("share.directory", "must be a folder inside the share, e.g. ledger/backups");
+	}
+	const id = (k: "uid" | "gid") => {
+		if (t[k] === undefined) return cur[k] ?? 990;
+		if (!Number.isInteger(t[k]) || (t[k] as number) < 0 || (t[k] as number) > 4294967294) err.add(`share.${k}`, "must be a number from 0 to 4294967294");
+		return t[k] as number;
+	};
+	const uid = id("uid");
+	const gid = id("gid");
+	if (mode === "smb") {
 		if (username.length > 100 || /[\x00-\x1f]/.test(username)) err.add("share.username", "is not valid");
 		if (domain.length > 100 || /[\x00-\x1f]/.test(domain)) err.add("share.domain", "is not valid");
 	}
@@ -386,11 +409,12 @@ export function checkShare(t: Record<string, unknown>, cur: ShareTarget, err: Va
 		if (typeof t.password !== "string" || t.password.length > 200 || /[\x00-\x1f]/.test(t.password)) err.add("share.password", "is not valid");
 		else password = t.password;
 	}
-	return { enabled: t.enabled as boolean, mode: mode as ShareTarget["mode"], path: path_, server, share, directory, username, password, domain, keep_days: t.keep_days as number };
+	return { enabled: t.enabled as boolean, mode: mode as ShareTarget["mode"], path: path_, server, share, directory, username, password, domain, uid, gid, keep_days: t.keep_days as number };
 }
 
-/** Where a dump goes, for messages: \\server\share\folder or the mounted path. */
+/** Where a dump goes, for messages: \\server\share\folder, server:/export/folder or the mounted path. */
 export function shareLabel(t: ShareTarget): string {
+	if (t.mode === "nfs") return `${t.server}:${t.share}${t.directory ? `${t.share.endsWith("/") ? "" : "/"}${t.directory}` : ""}`;
 	return t.mode === "folder" ? t.path : `\\\\${t.server}\\${t.share}${t.directory ? "\\" + t.directory.replaceAll("/", "\\") : ""}`;
 }
 
@@ -465,6 +489,7 @@ const freeSpace = (out: string) => {
 /** Checks the share can be written to; reports free space. */
 export async function testShare(t: ShareTarget, workDir: string): Promise<{ ok: boolean; message: string; free_bytes: number | null }> {
 	if (t.mode === "folder") return testFolder(t.path);
+	if (t.mode === "nfs") return testNfs(t, workDir);
 	try {
 		const cd = await smbEnterDir(t, workDir);
 		const probe = path.join(workDir, `ledger-write-test-${process.pid}`);
@@ -498,6 +523,7 @@ function parseSmbLs(line: string): { name: string; dir: boolean; size: number; a
 /** The newest backups on the share, for the settings page: folders with their total size. */
 export async function listShareDumps(t: ShareTarget, workDir: string, limit = 10): Promise<BackupEntry[]> {
 	if (t.mode === "folder") return listFolderDumps(t.path, limit);
+	if (t.mode === "nfs") return listNfsDumps(t, limit).catch(() => []);
 	const out = await smbclient(t, workDir, [...(t.directory ? [`cd "${t.directory}"`] : []), "recurse ON", "ls"]).catch(() => "");
 	const entries = new Map<string, BackupEntry>();
 	let current = ""; // the folder the following lines list ("" = the backups folder itself)
@@ -555,6 +581,7 @@ export async function fetchShareBackup(t: ShareTarget, workDir: string, name: st
 		}
 		return;
 	}
+	if (t.mode === "nfs") return fetchNfsBackup(t, name, dest);
 	await smbclient(t, workDir, [`cd "${t.directory ? `${t.directory}/` : ""}${name}"`, `lcd "${dest}"`, "recurse ON", "prompt OFF", "mget *"]);
 }
 
@@ -636,6 +663,7 @@ function foldersOf(items: BackupItem[]): string[] {
 /** Puts a backup folder on the share and removes backups older than keep_days. */
 async function copyToShare(folder: string, items: BackupItem[], t: ShareTarget, now: number, workDir: string): Promise<string> {
 	if (t.mode === "folder") return copyToFolder(folder, items, t, now);
+	if (t.mode === "nfs") return copyToNfs(folder, items, t, now);
 	// The file names become part of smbclient's commands. Ledger only ever stores names that are
 	// safe there, but a restored backup's files/ could carry others (a quote, a semicolon): those
 	// are left out rather than given the chance to add commands of their own.
@@ -742,6 +770,122 @@ async function copyToFolder(folder: string, items: BackupItem[], t: ShareTarget,
 		}
 	}
 	return `Saved ${folder} to ${t.path}${removed ? `; removed ${removed} older than ${t.keep_days} days` : ""}.`;
+}
+
+// An NFS export, through Ledger's own NFSv3 client.
+
+/**
+ * Whether a change of share settings points at another place on an NFS
+ * server. NFS has no password (anyone may claim any uid), so like a folder on
+ * the server only admins of the main books choose one: otherwise one
+ * organization's admin could reach another's backups on the same export.
+ */
+export function nfsPlaceChanged(next: ShareTarget, cur: ShareTarget): boolean {
+	if (next.mode !== "nfs") return false;
+	return cur.mode !== "nfs" || (["server", "share", "directory", "uid", "gid"] as const).some((k) => next[k] !== cur[k]);
+}
+
+const nfsTarget = (t: ShareTarget) => ({ server: t.server, export: t.share, uid: t.uid ?? 990, gid: t.gid ?? 990 });
+
+async function testNfs(t: ShareTarget, workDir: string): Promise<{ ok: boolean; message: string; free_bytes: number | null }> {
+	try {
+		return await withNfs(nfsTarget(t), async (c) => {
+			const dir = await c.mkdirp(t.directory);
+			await fsp.mkdir(workDir, { recursive: true, mode: 0o700 });
+			const probe = path.join(workDir, `ledger-nfs-test-${process.pid}-${Date.now()}`);
+			await fsp.writeFile(probe, "ok");
+			try {
+				await c.upload(dir, ".ledger-write-test", probe);
+				await c.remove(dir, ".ledger-write-test");
+			} finally {
+				await fsp.rm(probe, { force: true });
+			}
+			const free = await c.freeBytes(dir).catch(() => null);
+			return { ok: true, message: `${shareLabel(t)} is writable${free !== null ? `; ${(free / 1024 ** 3).toFixed(1)} GiB free` : ""}.`, free_bytes: free };
+		});
+	} catch (e) {
+		return { ok: false, message: `Can't write to ${shareLabel(t)}: ${(e as Error).message}`, free_bytes: null };
+	}
+}
+
+/** The total size of the files in a folder on the export (and its folders, a few levels down). */
+async function nfsTreeSize(c: NfsClient, fh: Buffer, depth = 0): Promise<number> {
+	let size = 0;
+	for (const e of await c.readdir(fh)) {
+		if (e.attr.type === NF3DIR) size += depth < 5 ? await nfsTreeSize(c, e.fh, depth + 1) : 0;
+		else size += e.attr.size;
+	}
+	return size;
+}
+
+async function listNfsDumps(t: ShareTarget, limit: number): Promise<BackupEntry[]> {
+	return withNfs(nfsTarget(t), async (c) => {
+		const dir = await c.walk(t.directory);
+		if (!dir) return [];
+		const out: BackupEntry[] = [];
+		for (const e of await c.readdir(dir)) {
+			if (e.attr.type === NF3DIR && FOLDER_RE.test(e.name)) out.push({ name: e.name, size_bytes: 0, modified_at: new Date(e.attr.mtime).toISOString() });
+			else if (e.attr.type === NF3REG && DUMP_RE.test(e.name) && e.name.endsWith(".dump")) out.push({ name: e.name, size_bytes: e.attr.size, modified_at: new Date(e.attr.mtime).toISOString() });
+		}
+		const list = newestFirst(out).slice(0, limit);
+		for (const b of list) {
+			if (!FOLDER_RE.test(b.name)) continue;
+			const fh = (await c.lookup(dir, b.name))?.fh;
+			if (fh) b.size_bytes = await nfsTreeSize(c, fh);
+		}
+		return list;
+	});
+}
+
+async function fetchNfsBackup(t: ShareTarget, name: string, dest: string): Promise<void> {
+	await withNfs(nfsTarget(t), async (c) => {
+		const dir = await c.walk(t.directory);
+		const top = dir ? await c.lookup(dir, name) : null;
+		if (!top || top.attr.type !== NF3DIR) throw new Error(`${name} is no longer on ${shareLabel(t)}`);
+		const walk = async (fh: Buffer, local: string, depth: number): Promise<void> => {
+			await fsp.mkdir(local, { recursive: true, mode: 0o700 });
+			for (const e of await c.readdir(fh)) {
+				if (!SAFE_NAME.test(e.name)) continue;
+				if (e.attr.type === NF3DIR) {
+					if (depth < 10) await walk(e.fh, path.join(local, e.name), depth + 1);
+				} else if (e.attr.type === NF3REG) await c.download(e.fh, path.join(local, e.name), e.name);
+			}
+		};
+		await walk(top.fh, dest, 0);
+	});
+}
+
+async function copyToNfs(folder: string, items: BackupItem[], t: ShareTarget, now: number): Promise<string> {
+	return withNfs(nfsTarget(t), async (c) => {
+		const dir = await c.mkdirp(t.directory);
+		// Upload into a temporary folder, then rename it, so a half-written backup never looks complete.
+		const tmp = `.${folder}.tmp`;
+		await c.removeTree(dir, tmp);
+		const tmpFh = await c.mkdir(dir, tmp);
+		const dirs = new Map<string, Buffer>([["", tmpFh]]);
+		for (const d of foldersOf(items)) {
+			const parent = dirs.get(d.split("/").slice(0, -1).join("/"))!;
+			dirs.set(d, await c.mkdir(parent, d.split("/").at(-1)!));
+		}
+		for (const it of items) {
+			const parts = it.rel.split("/");
+			await c.upload(dirs.get(parts.slice(0, -1).join("/"))!, parts.at(-1)!, it.src);
+		}
+		// A backup started in the same second (by hand, twice) replaces the first.
+		await c.removeTree(dir, folder);
+		await c.rename(dir, tmp, dir, folder);
+		// Old backups: folders by the time in their name, and files from before 0.13.1 by theirs.
+		let removed = 0;
+		for (const e of await c.readdir(dir)) {
+			if (e.name === folder) continue;
+			const at = e.attr.type === NF3DIR ? folderTime(e.name) : DUMP_RE.test(e.name) ? dumpTime(e.name) : null;
+			if (at !== null && now - at > t.keep_days * 86_400_000) {
+				await c.removeTree(dir, e.name);
+				if (isBackupFolder(e.name)) removed++;
+			}
+		}
+		return `Saved ${folder} to ${shareLabel(t)}${removed ? `; removed ${removed} older than ${t.keep_days} days` : ""}.`;
+	});
 }
 
 // ---------------------------------------------------------------------------

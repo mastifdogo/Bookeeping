@@ -355,14 +355,15 @@
 
 	<section class="card">
 		<h2>
-			<label class="inline big"><input type="checkbox" bind:checked={form.share.enabled} /> Network share (SMB)</label>
+			<label class="inline big"><input type="checkbox" bind:checked={form.share.enabled} /> Network share (SMB or NFS)</label>
 		</h2>
 		<p class="muted small">
 			A shared folder on a NAS or another computer: TrueNAS, Synology, QNAP, Unraid, Windows, a Samba server… Ledger saves
 			each backup there and removes ones older than you choose.
 		</p>
 		<div class="segmented" role="radiogroup" aria-label="How Ledger reaches the share">
-			<label class:on={form.share.mode === 'smb'}><input type="radio" value="smb" bind:group={form.share.mode} /> Connect to the share</label>
+			<label class:on={form.share.mode === 'smb'}><input type="radio" value="smb" bind:group={form.share.mode} /> SMB share</label>
+			<label class:on={form.share.mode === 'nfs'}><input type="radio" value="nfs" bind:group={form.share.mode} disabled={!info.can_change_folder && info.config.share.mode !== 'nfs'} /> NFS export</label>
 			<label class:on={form.share.mode === 'folder'}><input type="radio" value="folder" bind:group={form.share.mode} /> Folder mounted into this container</label>
 		</div>
 		{#if form.share.mode === 'smb'}
@@ -383,6 +384,40 @@
 				Shown as <code>\\{form.share.server || 'server'}\{form.share.share || 'share'}{form.share.directory ? '\\' + form.share.directory.replaceAll('/', '\\') : ''}</code>.
 				The folder is created if it's missing. Give Ledger a user of its own that may write only to this share.
 			</p>
+		{:else if form.share.mode === 'nfs'}
+			<div class="row">
+				<label style="flex:1; min-width:12rem">Server <input bind:value={form.share.server} required placeholder="nas.local or 192.168.1.20" autocomplete="off" readonly={!info.can_change_folder} /></label>
+				<label style="flex:1; min-width:12rem">Export path <input bind:value={form.share.share} required placeholder="/mnt/tank/backups" autocomplete="off" readonly={!info.can_change_folder} /></label>
+				<label style="flex:1; min-width:9rem">Folder in the export <input bind:value={form.share.directory} placeholder="ledger" autocomplete="off" readonly={!info.can_change_folder} /></label>
+			</div>
+			<div class="row">
+				<label>User id <input type="number" min="0" bind:value={form.share.uid} style="width:7rem" readonly={!info.can_change_folder} /></label>
+				<label>Group id <input type="number" min="0" bind:value={form.share.gid} style="width:7rem" readonly={!info.can_change_folder} /></label>
+			</div>
+			<p class="muted small">
+				Shown as <code>{form.share.server || 'server'}:{form.share.share || '/export'}{form.share.directory ? '/' + form.share.directory : ''}</code>.
+				Ledger connects over NFSv3 itself (nothing is mounted, so it works in unprivileged containers). NFS has no password: the
+				files are written as the user and group ids above.
+			</p>
+			{#if !info.can_change_folder}
+				<p class="muted small">Only an admin of the main books can choose an NFS export. You can use an SMB share or Google Drive instead.</p>
+			{/if}
+			<details>
+				<summary class="small">Setting up the export (TrueNAS and others)</summary>
+				<ol class="small">
+					<li>Turn on NFSv3 for the NFS service (TrueNAS: <strong>System → Services → NFS</strong>, enable NFSv3).</li>
+					<li>
+						Allow connections from ordinary ports: TrueNAS <strong>Allow non-root mount</strong> in the NFS service, or the
+						<code>insecure</code> option in <code>/etc/exports</code> elsewhere.
+					</li>
+					<li>Limit the export to this container's IP address (TrueNAS: <strong>Hosts</strong> or <strong>Networks</strong>).</li>
+					<li>
+						Set <strong>Mapall User/Group</strong> to a NAS user that owns the dataset, so the files belong to it whatever ids are
+						sent; or put that user's ids above.
+					</li>
+					<li>Press <strong>Test</strong> below.</li>
+				</ol>
+			</details>
 		{:else}
 			<p class="muted small">
 				For a share mounted on the Proxmox host and bind-mounted into this container (ZFS snapshots and replication

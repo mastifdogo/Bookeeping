@@ -320,8 +320,8 @@ the server. Settings are kept in `/var/lib/ledger/backup/` (main books) and
 - **Schedule**: days, time and time zone (default: every day at 02:30).
   `ledger-backup.timer` checks every 15 minutes whether one is due. Ledger
   also backs up before installing an update.
-- **Network share (SMB)**: any SMB/CIFS share (TrueNAS, Synology, QNAP,
-  Unraid, Windows, Samba). Either
+- **Network share (SMB or NFS)**: any SMB/CIFS share (TrueNAS, Synology, QNAP,
+  Unraid, Windows, Samba) or NFS export. Either
   - **Connect to the share**: server, share name, a folder inside it
     (created if missing), user name, password and optional domain. Ledger
     uploads each dump with `smbclient` (installed by `install.sh` and the
@@ -329,6 +329,23 @@ the server. Settings are kept in `/var/lib/ledger/backup/` (main books) and
     and it works in unprivileged containers. Give Ledger a share user of its
     own that may write only there. The password is kept in
     `/var/lib/ledger/backup/` (mode 0600, not in the dumps). Or
+  - **NFS export**: server, export path (e.g. `/mnt/tank/backups`), a folder
+    inside it (created if missing), and the user and group ids to write as
+    (default 990, Ledger's own). Ledger speaks NFSv3 over TCP itself (the
+    portmapper on port 111, then mountd and NFS on port 2049), so nothing is
+    mounted and it works in unprivileged containers. NFS has no password, so
+    on the NAS:
+    - turn on NFSv3 (TrueNAS: System → Services → NFS);
+    - allow connections from non-reserved ports: TrueNAS **Allow non-root
+      mount**, or `insecure` in `/etc/exports` (Ledger runs as an ordinary
+      user and can't use ports below 1024);
+    - limit the export to the container's IP address (Hosts/Networks);
+    - set **Mapall User/Group** to a NAS user that owns the dataset, or enter
+      that user's ids in Ledger.
+
+    Only an admin of the main books can choose an NFS export (anyone who can
+    reach it can write as any user id). NFSv4-only servers are not supported.
+    Or
   - **Folder mounted into this container**: a directory such as
     `/app/csv_data/backups`, the bind mount from step 3 (anything under
     `/app/csv_data` or `/mnt` works). ZFS snapshots and replication of that

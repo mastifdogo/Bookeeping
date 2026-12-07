@@ -172,7 +172,8 @@ backend/src/dashboard.ts  Dashboard summary, notifications and to-dos
 backend/src/reconcile.ts  Reconciling accounts against statements
 backend/src/bills.ts      Bills: entered, changed, paid (in parts) and voided
 backend/src/statement-reading.ts  A statement is read (from what was already extracted, else by the AI); its lines are matched to the books
-backend/src/backup.ts     `ledger backup run`: dumps to an SMB share and/or Google Drive
+backend/src/backup.ts     `ledger backup run`: dumps to an SMB share, an NFS export and/or Google Drive
+backend/src/nfs.ts        A small NFSv3 client (no mount needed) for backups to an NFS export
 backend/src/restore.ts    Settings → Backups → Restore (per organization): the app's part and root's (`ledger update run`)
 backend/src/module-settings.ts  Module settings declared in ledger-module.json
 backend/src/cli.ts        `ledger user add|role|passwd|disable|enable|list`
@@ -701,7 +702,7 @@ Documents and is no longer offered when starting a reconciliation.
 ### Backups
 
 **Settings → Backups** sends database backups to a network share (any SMB
-share, or a folder mounted into the container), Google Drive, or both, on a schedule you choose, with **Back up now** and the result
+share, an NFS export, or a folder mounted into the container), Google Drive, or both, on a schedule you choose, with **Back up now** and the result
 of the last run. Each backup also carries CSV copies: the General Ledger and
 each module's data, readable in any spreadsheet. Details:
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#8-backups-and-restore).

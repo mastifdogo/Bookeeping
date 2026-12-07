@@ -96,6 +96,7 @@ import {
 	readOrgConfig,
 	listShareDumps,
 	checkShare,
+	nfsPlaceChanged,
 	nextBackupTime,
 	pollDeviceFlow,
 	publicConfig,
@@ -1604,6 +1605,9 @@ async function handlePutBackupConfig(c: Ctx): Promise<void> {
 	if (next.share.mode === "folder" && next.share.path !== cur.share.path && !c.user!.server_admin) {
 		throw new HttpError(403, "only an admin of the main books can change the folder on the server; use an SMB share or Google Drive, or ask them", "forbidden");
 	}
+	if (nfsPlaceChanged(next.share, cur.share) && !c.user!.server_admin) {
+		throw new HttpError(403, "only an admin of the main books can choose an NFS share; use an SMB share or Google Drive, or ask them", "forbidden");
+	}
 	await writeConfig(b.dir, next);
 	writeJSON(c.res, 200, await backupsInfo(c));
 }
@@ -1636,6 +1640,7 @@ async function handleTestShare(c: Ctx): Promise<void> {
 	const t = checkShare({ keep_days: 30, ...body, enabled: true }, cur, err);
 	err.throwIfAny();
 	if (t.mode === "folder" && t.path !== cur.path && !c.user!.server_admin) throw new HttpError(403, "only an admin of the main books can change the folder on the server", "forbidden");
+	if (nfsPlaceChanged(t, cur) && !c.user!.server_admin) throw new HttpError(403, "only an admin of the main books can choose an NFS share", "forbidden");
 	writeJSON(c.res, 200, await testShare(t, b.work));
 }
 

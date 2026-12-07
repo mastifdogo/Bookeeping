@@ -17,6 +17,7 @@ import { today } from "../src/date.ts";
 import { postItem } from "../src/dashboard.ts";
 import { fetchDriveBackup, orgBackupDir, readBackupStatus, readConfig, readOrgConfig, runBackup } from "../src/backup.ts";
 import { fakeGoogle } from "./fake-google.ts";
+import { startFakeNfs } from "./fake-nfs.ts";
 import { fakeAi, fakeGmail, fakeMail } from "./fake-services.ts";
 
 type Line = { account_code: string; debit_cents: number; credit_cents: number; memo?: string };
@@ -3363,6 +3364,49 @@ test("backups: settings from Ledger 0.11.2 (TrueNAS folder) carry over", async (
 	assert.equal(info.config.share.keep_days, 14);
 	assert.equal(info.status.last_ok.share, "2026-11-01T02:30:00.000Z");
 	assert.equal(info.status.results[0].target, "share");
+});
+
+test("backups: straight to an NFS export", async (t) => {
+	const ta = await setupTestApp(t);
+	if (!ta) return;
+	const { app, call } = ta;
+	await mkdir(app.backup.dir, { mode: 0o700 });
+	const exp = await mkdtemp(path.join(tmpdir(), "ledger-nfs-"));
+	const srv = await startFakeNfs(exp);
+	const prev = process.env.LEDGER_NFS_PORTMAP_PORT;
+	process.env.LEDGER_NFS_PORTMAP_PORT = String(srv.port);
+	t.after(async () => {
+		if (prev === undefined) delete process.env.LEDGER_NFS_PORTMAP_PORT;
+		else process.env.LEDGER_NFS_PORTMAP_PORT = prev;
+		await srv.close();
+		await rm(exp, { recursive: true, force: true });
+	});
+	const nfs = { enabled: true, mode: "nfs", server: "127.0.0.1", share: "/mnt/tank/backups", directory: "ledger", uid: 1000, gid: 1000, keep_days: 7 };
+	const schedule = { enabled: false, days: [1], time: "02:30", timezone: "UTC" };
+	const google = { enabled: false, client_id: "", keep_count: 5 };
+
+	let r = await call("POST", "/backups/share/test", nfs);
+	assert.equal(r.json().ok, true, r.text);
+	expectStatus(await call("PUT", "/backups/config", { schedule, share: { ...nfs, share: "relative" }, google }), 422);
+	r = await call("PUT", "/backups/config", { schedule, share: nfs, google });
+	expectStatus(r, 200);
+	assert.equal(r.json().config.share.mode, "nfs");
+	assert.equal(r.json().config.share.uid, 1000);
+
+	const dump = async (f: string) => writeFile(f, "PGDMP fake dump");
+	let out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", dump, now: () => Date.parse("2026-11-01T02:30:00Z") });
+	assert.equal(out.status.state, "ok", out.status.message);
+	out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", dump, now: () => Date.parse("2026-11-11T02:30:00Z") });
+	assert.equal(out.status.state, "ok", out.status.message);
+	assert.match(out.status.results[0]!.message, /Saved ledger-2026-11-11_02-30-00\+0000 to 127\.0\.0\.1:\/mnt\/tank\/backups\/ledger; removed 1 older than 7 days/);
+	const names = (await readdir(path.join(exp, "ledger"))).sort();
+	assert.deepEqual(names, ["ledger-2026-11-11_02-30-00+0000", "settings-2026-11-11_02-30-00+0000"]);
+	assert.equal(await readFile(path.join(exp, "ledger", names[0]!, "ledger.dump"), "utf8"), "PGDMP fake dump");
+	const info = (await call("GET", "/backups")).json();
+	assert.deepEqual(info.share_files.map((f: any) => f.name), ["ledger-2026-11-11_02-30-00+0000"]);
+	assert.ok(info.share_files[0].size_bytes > "PGDMP fake dump".length, "the dump and the CSV copy");
+	r = await call("GET", "/backups/restorable");
+	assert.ok(r.json().backups.some((b: any) => b.source === "share" && b.name === "ledger-2026-11-11_02-30-00+0000"));
 });
 
 // Needs a real SMB server: TEST_SMB=//127.0.0.1/backups and TEST_SMB_USER, TEST_SMB_PASSWORD.
