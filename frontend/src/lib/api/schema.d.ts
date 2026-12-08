@@ -2029,6 +2029,85 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/integrations/docwiki": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * DocWiki, the document archive Ledger copies its documents to (admin)
+         * @description `documents` counts the current organization's documents; a copy goes
+         *     through every organization's.
+         */
+        get: operations["getDocwiki"];
+        /**
+         * Set DocWiki's address, token and root certificate, and what is copied (admin)
+         * @description Only the fields given change. `token` omitted or null keeps the saved
+         *     one; a new `url` forgets it, so it must be given again. `url` must be
+         *     https://; `ca_pem` is DocWiki's root (its /ca.crt), "" to trust only
+         *     the system's roots.
+         */
+        put: operations["putDocwiki"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/integrations/docwiki/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Check the address, certificate and token against DocWiki's /status; nothing is copied (admin) */
+        post: operations["testDocwiki"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/integrations/docwiki/copy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start copying every organization's waiting documents to DocWiki (admin) */
+        post: operations["copyToDocwiki"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/integrations/docwiki/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Let this organization's skipped and failed documents be tried again on the next copy (admin) */
+        post: operations["retryDocwiki"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/integrations/gmail": {
         parameters: {
             query?: never;
@@ -4070,6 +4149,57 @@ export interface components {
                 }[];
             };
             modules: components["schemas"]["ModuleChoice"][];
+        };
+        DocwikiInfo: {
+            available: boolean;
+            config: {
+                url: string;
+                has_token: boolean;
+                configured: boolean;
+                ca: {
+                    /** @description SHA-256 */
+                    fingerprint: string;
+                    subject: string;
+                    /** Format: date-time */
+                    not_after: string;
+                } | null;
+                /** @description Copy new documents every ten minutes */
+                auto: boolean;
+                kinds: ("receipt" | "bill" | "statement" | "invoice" | "other")[];
+                /** @description Copies are marked local_only */
+                local_only: boolean;
+                /** @description DocWiki refused the token; automatic copies wait for a new one */
+                auth_failed: boolean;
+            };
+            documents: {
+                copied: number;
+                skipped: number;
+                failed: number;
+                waiting: number;
+                problems: {
+                    document_id: number;
+                    title: string;
+                    /** @enum {string} */
+                    status: "skipped" | "failed";
+                    detail: string;
+                    /** Format: date-time */
+                    at: string;
+                }[];
+            };
+            running: boolean;
+            last_run: {
+                /** @enum {string} */
+                trigger: "manual" | "automatic";
+                /** Format: date-time */
+                started_at: string;
+                /** Format: date-time */
+                finished_at: string | null;
+                copied: number;
+                duplicates: number;
+                skipped: number;
+                failed: number;
+                error: string | null;
+            } | null;
         };
         GmailInfo: {
             available: boolean;
@@ -7892,6 +8022,131 @@ export interface operations {
                         imap: components["schemas"]["MailCheck"];
                         smtp: components["schemas"]["MailCheck"];
                     };
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getDocwiki: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocwikiInfo"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    putDocwiki: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @example https://dms.lan */
+                    url?: string;
+                    token?: string | null;
+                    ca_pem?: string;
+                    auto?: boolean;
+                    kinds?: ("receipt" | "bill" | "statement" | "invoice" | "other")[];
+                    local_only?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocwikiInfo"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    testDocwiki: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        version: string;
+                        nas_ok: boolean;
+                        nas_reason: string;
+                        documents: {
+                            [key: string]: number;
+                        };
+                        root_sha256: string | null;
+                    };
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    copyToDocwiki: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Started, or already running */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocwikiInfo"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    retryDocwiki: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocwikiInfo"];
                 };
             };
             default: components["responses"]["Error"];

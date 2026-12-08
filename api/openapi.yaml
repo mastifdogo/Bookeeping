@@ -3120,6 +3120,101 @@ paths:
                   smtp: { $ref: '#/components/schemas/MailCheck' }
         default: { $ref: '#/components/responses/Error' }
 
+  /integrations/docwiki:
+    get:
+      tags: [Integrations]
+      operationId: getDocwiki
+      summary: DocWiki, the document archive Ledger copies its documents to (admin)
+      description: |
+        `documents` counts the current organization's documents; a copy goes
+        through every organization's.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DocwikiInfo' }
+        default: { $ref: '#/components/responses/Error' }
+    put:
+      tags: [Integrations]
+      operationId: putDocwiki
+      summary: Set DocWiki's address, token and root certificate, and what is copied (admin)
+      description: |
+        Only the fields given change. `token` omitted or null keeps the saved
+        one; a new `url` forgets it, so it must be given again. `url` must be
+        https://; `ca_pem` is DocWiki's root (its /ca.crt), "" to trust only
+        the system's roots.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                url: { type: string, example: 'https://dms.lan' }
+                token: { type: string, nullable: true }
+                ca_pem: { type: string }
+                auto: { type: boolean }
+                kinds:
+                  type: array
+                  items: { type: string, enum: [receipt, bill, statement, invoice, other] }
+                local_only: { type: boolean }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DocwikiInfo' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /integrations/docwiki/test:
+    post:
+      tags: [Integrations]
+      operationId: testDocwiki
+      summary: Check the address, certificate and token against DocWiki's /status; nothing is copied (admin)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version, nas_ok, nas_reason, documents, root_sha256]
+                properties:
+                  version: { type: string }
+                  nas_ok: { type: boolean }
+                  nas_reason: { type: string }
+                  documents: { type: object, additionalProperties: { type: integer } }
+                  root_sha256: { type: string, nullable: true }
+        default: { $ref: '#/components/responses/Error' }
+
+  /integrations/docwiki/copy:
+    post:
+      tags: [Integrations]
+      operationId: copyToDocwiki
+      summary: Start copying every organization's waiting documents to DocWiki (admin)
+      responses:
+        '202':
+          description: Started, or already running
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DocwikiInfo' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /integrations/docwiki/retry:
+    post:
+      tags: [Integrations]
+      operationId: retryDocwiki
+      summary: Let this organization's skipped and failed documents be tried again on the next copy (admin)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DocwikiInfo' }
+        default: { $ref: '#/components/responses/Error' }
+
   /integrations/gmail:
     get:
       tags: [Integrations]
@@ -5433,6 +5528,65 @@ components:
                       smtp_security: { $ref: '#/components/schemas/MailSecurity' }
                       trust_certificate: { type: boolean }
         modules: { type: array, items: { $ref: '#/components/schemas/ModuleChoice' } }
+    DocwikiInfo:
+      type: object
+      required: [available, config, documents, running, last_run]
+      properties:
+        available: { type: boolean }
+        config:
+          type: object
+          required: [url, has_token, configured, ca, auto, kinds, local_only, auth_failed]
+          properties:
+            url: { type: string }
+            has_token: { type: boolean }
+            configured: { type: boolean }
+            ca:
+              type: object
+              nullable: true
+              required: [fingerprint, subject, not_after]
+              properties:
+                fingerprint: { type: string, description: SHA-256, as DocWiki's console shows it }
+                subject: { type: string }
+                not_after: { type: string, format: date-time }
+            auto: { type: boolean, description: Copy new documents every ten minutes }
+            kinds:
+              type: array
+              items: { type: string, enum: [receipt, bill, statement, invoice, other] }
+            local_only: { type: boolean, description: Copies are marked local_only, so DocWiki never sends them to Claude }
+            auth_failed: { type: boolean, description: DocWiki refused the token; automatic copies wait for a new one }
+        documents:
+          type: object
+          required: [copied, skipped, failed, waiting, problems]
+          properties:
+            copied: { type: integer }
+            skipped: { type: integer }
+            failed: { type: integer }
+            waiting: { type: integer }
+            problems:
+              type: array
+              items:
+                type: object
+                required: [document_id, title, status, detail, at]
+                properties:
+                  document_id: { type: integer }
+                  title: { type: string }
+                  status: { type: string, enum: [skipped, failed] }
+                  detail: { type: string }
+                  at: { type: string, format: date-time }
+        running: { type: boolean }
+        last_run:
+          type: object
+          nullable: true
+          required: [trigger, started_at, finished_at, copied, duplicates, skipped, failed, error]
+          properties:
+            trigger: { type: string, enum: [manual, automatic] }
+            started_at: { type: string, format: date-time }
+            finished_at: { type: string, format: date-time, nullable: true }
+            copied: { type: integer }
+            duplicates: { type: integer }
+            skipped: { type: integer }
+            failed: { type: integer }
+            error: { type: string, nullable: true }
     GmailInfo:
       type: object
       required: [available, config, modules]

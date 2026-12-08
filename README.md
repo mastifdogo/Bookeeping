@@ -184,6 +184,7 @@ backend/src/gmail.ts      Settings → Mail → Gmail (OAuth with PKCE) and ctx.
 backend/src/documents.ts  Documents: the one file store (any file type) on the data share, and ctx.documents
 backend/src/document-tags.ts  Tags on files and the data read out of them, shared with every module
 backend/src/mail.ts       Settings → Mail (IMAP/SMTP, e.g. Proton Mail Bridge) and ctx.mail
+backend/src/docwiki.ts    Settings → DocWiki: copies documents to the DocWiki archive over HTTPS
 backend/src/mail-client.ts  IMAP and SMTP clients; mime.ts reads messages
 backend/src/update.ts     Update schedule, status files, due-time logic (shared by app and updater)
 backend/src/updater.ts    `ledger update run`: the root updater (GitHub Releases, verify, install, rollback, reboot)
@@ -644,6 +645,21 @@ data has been read out (a module parsed a statement, or you approved what
 the AI found on a bill), that data is kept with the file and the file is
 tagged **extracted**: the page shows what was read, and no module reads the
 file a second time. **Forget this data** makes it be read again.
+
+**Settings → DocWiki** (server admins) copies the documents to
+[DocWiki](https://github.com/mastifdogo/DMS), the self-hosted archive that
+OCRs them and makes them searchable. Give it DocWiki's `https://` address,
+a token made for Ledger on the DocWiki machine
+(`docwiki api-token create ledger`, without `--read-only`) and DocWiki's root
+certificate (`http://<docwiki>/ca.crt`; check its fingerprint against
+`docwiki doctor` before saving). PDFs and pictures of the chosen kinds, in
+every organization, are copied every ten minutes or with **Copy now**; other
+files are skipped, and a file DocWiki already has counts as copied. While
+DocWiki or its NAS is away the documents wait for the next copy; a refused
+token stops automatic copies until a new one is saved. Copies can be marked
+`local_only`, so DocWiki never sends them to Claude. Nothing is deleted from
+DocWiki, and the token is kept with the other integrations, outside the
+backups.
 
 ### Reconciliation
 

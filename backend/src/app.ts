@@ -7,6 +7,7 @@ import { modulesDir } from "./modules.ts";
 import { integrationsDir } from "./integrations.ts";
 import { gmailEndpoints, type GoogleEndpoints as GmailEndpoints, type PendingAuth } from "./gmail.ts";
 import { OrgPools, routedPool } from "./orgs.ts";
+import type { DocwikiState } from "./docwiki.ts";
 import { backupStateDir, googleEndpoints, type DeviceCode, type GoogleEndpoints } from "./backup.ts";
 
 /** Shared dependencies for handlers and ledger operations. */
@@ -37,6 +38,8 @@ export interface App {
 	/** AI and Gmail settings (integrationsDir), Gmail endpoints and a pending OAuth attempt. */
 	integrations: { dir: string; gmail: GmailEndpoints; pendingGmail: PendingAuth | null };
 	/** Backups: state directory (each organization's settings and status are inside), main database URL, Google endpoints; per organization (database name, "" for the main books): a pending Drive connection, a running backup, a restore being prepared. */
+	/** Copying documents to DocWiki: the copy running now and the latest one. */
+	docwiki: DocwikiState;
 	backup: { dir: string; databaseUrl: string; google: GoogleEndpoints; device: Map<string, DeviceCode>; running: Map<string, Promise<unknown>>; restoring: Map<string, Promise<unknown>> };
 }
 
@@ -76,6 +79,7 @@ export function newApp(
 		update: cfg.update ?? updateDirs(),
 		modules: new ModuleHost(cfg.modulesDir ?? modulesDir()),
 		integrations: { dir: cfg.integrationsDir ?? integrationsDir(), gmail: cfg.gmail ?? gmailEndpoints(), pendingGmail: null },
+		docwiki: { running: null, last: null },
 		backup: { dir: cfg.backupDir ?? backupStateDir(), databaseUrl: cfg.databaseUrl ?? "", google: cfg.google ?? googleEndpoints(), device: new Map(), running: new Map(), restoring: new Map() },
 	};
 }

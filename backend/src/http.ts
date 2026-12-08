@@ -81,6 +81,7 @@ import { applyLlmChange, listModels, llmComplete, llmUsage, pickConnection, publ
 import { analyzeUpload, cleanMapping, getUpload, MIGRATION_KINDS, planFor, runMigration } from "./migrate.ts";
 import { analyzeImport, cleanImportMapping, getImportUpload, publicPlan } from "./module-import.ts";
 import { applyMailChange, publicMailConfig, readMailConfig, testMail } from "./mail.ts";
+import { applyDocwikiChange, docwikiCounts, docwikiStatus, publicDocwikiConfig, readDocwikiConfig, retryDocwiki, startDocwikiCopy } from "./docwiki.ts";
 import { applyGmailChange, codeFromPaste, finishAuth, publicGmailConfig, readGmailConfig, REDIRECT_URI, revoke as revokeGmail, startAuth } from "./gmail.ts";
 import { decodeDashboardLayout, decodeSidebar, getDashboardLayout, getSidebar, putDashboardLayout, putSidebar } from "./settings.ts";
 import {
@@ -1816,6 +1817,50 @@ async function handleGmailDisconnect(c: Ctx): Promise<void> {
 	writeJSON(c.res, 200, await gmailInfo(c));
 }
 
+async function docwikiInfo(c: Ctx) {
+	const dir = c.app.integrations.dir;
+	const config = await readDocwikiConfig(dir);
+	return {
+		available: await integrationsAvailable(dir),
+		config: publicDocwikiConfig(config),
+		documents: await docwikiCounts(c.app, config),
+		running: c.app.docwiki.running !== null,
+		last_run: c.app.docwiki.last,
+	};
+}
+
+async function handleGetDocwiki(c: Ctx): Promise<void> {
+	writeJSON(c.res, 200, await docwikiInfo(c));
+}
+
+async function handlePutDocwiki(c: Ctx): Promise<void> {
+	await requireIntegrations(c.app.integrations.dir);
+	const body = await decodeBody(c, true, (v) => plainJson(v));
+	await writeIntegration(c.app.integrations.dir, "docwiki", applyDocwikiChange(await readDocwikiConfig(c.app.integrations.dir), body));
+	writeJSON(c.res, 200, await docwikiInfo(c));
+}
+
+/** Checks the address, certificate and token against DocWiki's /status; copies nothing. */
+async function handleTestDocwiki(c: Ctx): Promise<void> {
+	await requireIntegrations(c.app.integrations.dir);
+	writeJSON(c.res, 200, await docwikiStatus(await readDocwikiConfig(c.app.integrations.dir)));
+}
+
+/** Starts copying every organization's waiting documents (or joins the copy already running). */
+async function handleCopyDocwiki(c: Ctx): Promise<void> {
+	await requireIntegrations(c.app.integrations.dir);
+	const config = await readDocwikiConfig(c.app.integrations.dir);
+	if (!config.url || !config.token) throw new ConflictError("enter DocWiki's address and a token first");
+	void startDocwikiCopy(c.app, "manual");
+	writeJSON(c.res, 202, await docwikiInfo(c));
+}
+
+/** Lets this organization's skipped and failed documents be tried again on the next copy. */
+async function handleRetryDocwiki(c: Ctx): Promise<void> {
+	await retryDocwiki(c.app);
+	writeJSON(c.res, 200, await docwikiInfo(c));
+}
+
 async function handleGetDashboard(c: Ctx): Promise<void> {
 	writeJSON(c.res, 200, await getDashboard(c.app));
 }
@@ -2735,6 +2780,12 @@ const ROUTES: Route[] = [
 	route("POST", "/integrations/gmail/start", "server", handleGmailStart),
 	route("POST", "/integrations/gmail/finish", "server", handleGmailFinish),
 	route("POST", "/integrations/gmail/disconnect", "server", handleGmailDisconnect),
+
+	route("GET", "/integrations/docwiki", "server", handleGetDocwiki),
+	route("PUT", "/integrations/docwiki", "server", handlePutDocwiki),
+	route("POST", "/integrations/docwiki/test", "server", handleTestDocwiki),
+	route("POST", "/integrations/docwiki/copy", "server", handleCopyDocwiki),
+	route("POST", "/integrations/docwiki/retry", "server", handleRetryDocwiki),
 
 	route("GET", "/system/update", "server", handleGetUpdate),
 	route("PUT", "/system/update/schedule", "server", handlePutUpdateSchedule),

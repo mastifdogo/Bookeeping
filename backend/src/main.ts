@@ -21,6 +21,7 @@ import { newApp } from "./app.ts";
 import { loadConfig, parseListenAddr } from "./config.ts";
 import { connectDB } from "./db.ts";
 import { createHandler } from "./http.ts";
+import { docwikiSweep } from "./docwiki.ts";
 import { log } from "./log.ts";
 import { runUserCommand } from "./cli.ts";
 import { installedServerVersion, installedVersion, updateDirs } from "./update.ts";
@@ -77,6 +78,11 @@ async function serve(): Promise<void> {
 	const sweep = () => sweepRootSessions(app).catch((err: Error) => log.warn("root: checking abandoned root sessions failed", { err: err.message }));
 	void sweep();
 	setInterval(sweep, 10 * 60_000).unref();
+
+	// Documents copied to DocWiki (Settings → DocWiki), when it is set up to copy them automatically.
+	const docwiki = () => docwikiSweep(app).catch((err: Error) => log.warn("docwiki: copying documents failed", { err: err.message }));
+	setTimeout(docwiki, 60_000).unref();
+	setInterval(docwiki, 10 * 60_000).unref();
 
 	let stopping = false;
 	const shutdown = () => {

@@ -19,6 +19,9 @@ import { fetchDriveBackup, orgBackupDir, readBackupStatus, readConfig, readOrgCo
 import { fakeGoogle } from "./fake-google.ts";
 import { startFakeNfs } from "./fake-nfs.ts";
 import { fakeAi, fakeGmail, fakeMail } from "./fake-services.ts";
+import { fakeDocwiki } from "./fake-docwiki.ts";
+import { addDocument } from "../src/documents.ts";
+import { docwikiSweep } from "../src/docwiki.ts";
 
 type Line = { account_code: string; debit_cents: number; credit_cents: number; memo?: string };
 const dr = (code: string, cents: number): Line => ({ account_code: code, debit_cents: cents, credit_cents: 0 });
@@ -5494,4 +5497,102 @@ test("a vendor's statement: reconciled against the vendor's own account, lines m
 	await assert.rejects(startReconciliation(app, may, null), (e: unknown) => (e as { status?: number; code?: string }).status === 409 && (e as { code?: string }).code === "out_of_order");
 	const early = await startReconciliation(app, { ...may, out_of_order: true }, null);
 	assert.deepEqual([early.reconciliation.status, early.reconciliation.statement_date], ["open", "2026-05-31"]);
+});
+
+test("DocWiki: documents are copied over HTTPS, trusting DocWiki's own root, and a bad token stops the copies", async (t) => {
+	const ta = await setupTestApp(t);
+	if (!ta) return;
+	const { app, call } = ta;
+	const dw = await fakeDocwiki(t);
+	if (!dw) return t.skip("openssl is not installed");
+	await mkdir(app.integrations.dir, { mode: 0o700 });
+	const by = { source: "user", userId: null };
+	const pdf = (s: string) => Buffer.from(`%PDF-1.4\n${s}\n%%EOF\n`);
+	const hydro = await addDocument(app, { kind: "receipt", filename: "Hydro March.pdf", data: pdf("hydro") }, by);
+	const csv = await addDocument(app, { kind: "statement", filename: "chequing.csv", data: Buffer.from("date,amount\n2026-03-01,4.00\n") }, by);
+	const invoice = await addDocument(app, { kind: "invoice", filename: "INV-0031.pdf", data: pdf("invoice 31") }, by);
+	const copy = async () => {
+		expectStatus(await call("POST", "/integrations/docwiki/copy"), 202);
+		await app.docwiki.running;
+		return (await call("GET", "/integrations/docwiki")).json();
+	};
+
+	let r = await call("GET", "/integrations/docwiki");
+	expectStatus(r, 200);
+	assert.equal(r.json().config.configured, false);
+	assert.equal(r.json().documents.waiting, 3);
+	expectStatus(await call("POST", "/integrations/docwiki/copy"), 409);
+
+	// Only https:// addresses, only a root certificate.
+	for (const bad of [{ url: "http://dms.lan:8080" }, { url: "dms.lan" }, { ca_pem: "not a cert" }, { kinds: ["photos"] }, { token: "has space" }, { colour: "red" }]) {
+		expectStatus(await call("PUT", "/integrations/docwiki", bad), 422);
+	}
+	r = await call("PUT", "/integrations/docwiki", { url: dw.base + "/api/v1/", token: dw.token, kinds: ["receipt", "statement"] });
+	expectStatus(r, 200);
+	assert.deepEqual([r.json().config.url, r.json().config.has_token, r.json().config.ca], [dw.base, true, null]);
+	assert.equal(JSON.stringify(r.json()).includes(dw.token), false); // the token never leaves the server
+
+	// Without DocWiki's root its certificate is not trusted: said so, and nothing is sent.
+	r = await call("POST", "/integrations/docwiki/test");
+	expectStatus(r, 502);
+	assert.match(r.json().error.message, /certificate not trusted: install DocWiki's root/);
+	let info = await copy();
+	assert.match(info.last_run.error, /certificate not trusted/);
+	assert.equal(dw.requests, 0);
+
+	r = await call("PUT", "/integrations/docwiki", { ca_pem: dw.ca });
+	expectStatus(r, 200);
+	assert.match(r.json().config.ca.fingerprint, /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/);
+	assert.equal(r.json().config.has_token, true);
+	r = await call("POST", "/integrations/docwiki/test");
+	expectStatus(r, 200);
+	assert.deepEqual([r.json().version, r.json().nas_ok], ["0.2.0", true]);
+
+	// Receipts and statements: the PDF is copied, the CSV statement skipped, the invoice left alone.
+	info = await copy();
+	assert.deepEqual([info.last_run.copied, info.last_run.skipped, info.last_run.error], [1, 1, null]);
+	assert.deepEqual(dw.uploads.map((u) => [u.name, u.type, u.data.toString(), u.local_only]), [["Hydro March.pdf", "application/pdf", pdf("hydro").toString(), false]]);
+	assert.deepEqual([info.documents.copied, info.documents.skipped, info.documents.waiting], [1, 1, 0]);
+	assert.deepEqual(info.documents.problems.map((p: any) => [p.document_id, p.status]), [[Number(csv.id), "skipped"]]);
+	const row = (await app.db.query(`SELECT docwiki_id FROM docwiki_copies WHERE document_id = $1`, [hydro.id])).rows[0];
+	assert.equal(Number(row.docwiki_id), 101);
+
+	// Nothing is copied twice; a NAS that is away stops the run and the document waits.
+	await call("PUT", "/integrations/docwiki", { kinds: ["receipt", "statement", "invoice"], local_only: true });
+	dw.failUploads = 503;
+	info = await copy();
+	assert.match(info.last_run.error, /can't take files right now/);
+	assert.equal(info.documents.waiting, 1);
+	dw.failUploads = null;
+	info = await copy();
+	assert.deepEqual([info.last_run.copied, dw.uploads.length, dw.uploads[1]!.local_only, info.documents.waiting], [1, 2, true, 0]);
+	assert.equal((await app.db.query(`SELECT count(*)::int AS n FROM docwiki_copies WHERE document_id = $1 AND status = 'copied'`, [invoice.id])).rows[0].n, 1);
+
+	// A file DocWiki already has is a success (Ledger forgot it had copied it).
+	await app.db.query(`DELETE FROM docwiki_copies WHERE document_id = $1`, [hydro.id]);
+	info = await copy();
+	assert.deepEqual([info.last_run.copied, info.last_run.duplicates, dw.uploads.length], [1, 1, 2]);
+
+	// Retry lets skipped ones be tried again.
+	r = await call("POST", "/integrations/docwiki/retry");
+	expectStatus(r, 200);
+	assert.equal(r.json().documents.waiting, 1);
+
+	// A refused token stops automatic copies until a new one is saved.
+	await addDocument(app, { kind: "receipt", filename: "fuel.pdf", data: pdf("fuel") }, by);
+	dw.token = "dwk_new";
+	info = await copy();
+	assert.match(info.last_run.error, /refused the token/);
+	assert.equal(info.config.auth_failed, true);
+	const asked = dw.requests;
+	await docwikiSweep(app);
+	assert.equal(dw.requests, asked);
+	r = await call("PUT", "/integrations/docwiki", { token: "dwk_new" });
+	assert.equal(r.json().config.auth_failed, false);
+	await docwikiSweep(app);
+	assert.deepEqual(dw.uploads.at(-1)!.name, "fuel.pdf");
+
+	// A new address forgets the token: it only goes to the server it was saved for.
+	r = await call("PUT", "/integrations/docwiki", { url: "https://other.lan" });
+	assert.deepEqual([r.json().config.has_token, r.json().config.configured], [false, false]);
 });
