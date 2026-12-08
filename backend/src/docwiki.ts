@@ -25,7 +25,7 @@ import type { App } from "./app.ts";
 import { queryRows } from "./db.ts";
 import { DOCUMENT_KINDS, readDocument, type DocumentKind } from "./documents.ts";
 import { HttpError, ValidationError } from "./errors.ts";
-import { readIntegration, writeIntegration } from "./integrations.ts";
+import { moduleIdList, readIntegration, writeIntegration } from "./integrations.ts";
 import { log } from "./log.ts";
 import { forEachOrg } from "./orgs.ts";
 
@@ -41,11 +41,13 @@ export interface DocwikiConfig {
 	kinds: DocumentKind[];
 	/** Send copies as local_only: DocWiki then never passes them to Claude. */
 	local_only: boolean;
+	/** Modules allowed to send files to DocWiki themselves (ctx.docwiki). */
+	allow_modules: string[];
 	/** DocWiki refused the token; automatic copies stop until it is changed (20 refusals lock Ledger out for five minutes). */
 	auth_failed: boolean;
 }
 
-export const DOCWIKI_DEFAULTS: DocwikiConfig = { url: "", token: "", ca_pem: "", auto: true, kinds: [...DOCUMENT_KINDS], local_only: false, auth_failed: false };
+export const DOCWIKI_DEFAULTS: DocwikiConfig = { url: "", token: "", ca_pem: "", auto: true, kinds: [...DOCUMENT_KINDS], local_only: false, allow_modules: [], auth_failed: false };
 
 export const readDocwikiConfig = (dir: string) => readIntegration(dir, "docwiki", DOCWIKI_DEFAULTS);
 
@@ -86,6 +88,7 @@ export function publicDocwikiConfig(c: DocwikiConfig) {
 		auto: c.auto,
 		kinds: c.kinds,
 		local_only: c.local_only,
+		allow_modules: c.allow_modules,
 		auth_failed: c.auth_failed,
 	};
 }
@@ -101,7 +104,7 @@ export function docwikiUrl(v: string): string | null {
 export function applyDocwikiChange(c: DocwikiConfig, v: unknown): DocwikiConfig {
 	const err = new ValidationError();
 	const o = (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as Record<string, unknown>;
-	for (const k of Object.keys(o)) if (!["url", "token", "ca_pem", "auto", "kinds", "local_only"].includes(k)) err.add(k, "unknown field");
+	for (const k of Object.keys(o)) if (!["url", "token", "ca_pem", "auto", "kinds", "local_only", "allow_modules"].includes(k)) err.add(k, "unknown field");
 	const next = structuredClone(c);
 	if (o.url !== undefined) {
 		if (typeof o.url !== "string") err.add("url", "must be a string");
@@ -146,6 +149,11 @@ export function applyDocwikiChange(c: DocwikiConfig, v: unknown): DocwikiConfig 
 	if (o.local_only !== undefined) {
 		if (typeof o.local_only !== "boolean") err.add("local_only", "must be true or false");
 		else next.local_only = o.local_only;
+	}
+	if (o.allow_modules !== undefined) {
+		const list = moduleIdList(o.allow_modules);
+		if (!list) err.add("allow_modules", "must be a list of module ids");
+		else next.allow_modules = list;
 	}
 	if (o.kinds !== undefined) {
 		if (!Array.isArray(o.kinds) || !o.kinds.every((k) => (DOCUMENT_KINDS as readonly unknown[]).includes(k))) err.add("kinds", `must list kinds of document: ${DOCUMENT_KINDS.join(", ")}`);
@@ -303,6 +311,18 @@ export function uploadName(filename: string, contentType: string): string {
 	return stem + ext;
 }
 
+/** Uploads one file → DocWiki's id for it, and whether DocWiki had it already. Throws DocwikiError. */
+async function upload(c: DocwikiConfig, file: { filename: string; content_type: string; data: Buffer }, localOnly: boolean): Promise<{ id: number; duplicate: boolean }> {
+	const form = multipart({ name: uploadName(file.filename, file.content_type), type: file.content_type, data: file.data }, localOnly ? { local_only: "true" } : {});
+	const { json } = await call(c, "POST", "/documents", form, UPLOAD_TIMEOUT_MS);
+	const id = Number(json?.document?.id);
+	if (!Number.isSafeInteger(id) || id <= 0) throw new DocwikiError(502, "DocWiki's answer named no document");
+	return { id, duplicate: json?.duplicate === true };
+}
+
+/** Whether DocWiki takes files of this media type. */
+export const docwikiTakes = (contentType: string) => Object.hasOwn(DOCWIKI_TYPES, contentType);
+
 // ---------------------------------------------------------------------------
 // Copying
 
@@ -372,12 +392,8 @@ async function copyOrg(app: App, c: DocwikiConfig, run: DocwikiRun): Promise<voi
 				run.failed++;
 				continue;
 			}
-			const form = multipart({ name: uploadName(d.filename, d.content_type), type: d.content_type, data }, c.local_only ? { local_only: "true" } : {});
 			try {
-				const { json } = await call(c, "POST", "/documents", form, UPLOAD_TIMEOUT_MS);
-				const docwikiId = Number(json?.document?.id);
-				if (!Number.isSafeInteger(docwikiId) || docwikiId <= 0) throw new DocwikiError(502, "DocWiki's answer named no document");
-				const duplicate = json?.duplicate === true;
+				const { id: docwikiId, duplicate } = await upload(c, { filename: d.filename, content_type: d.content_type, data }, c.local_only);
 				await record(app, d.id, "copied", { docwiki_id: docwikiId, duplicate });
 				run.copied++;
 				if (duplicate) run.duplicates++;
@@ -471,3 +487,56 @@ export async function retryDocwiki(app: App): Promise<number> {
 	return r.rowCount ?? 0;
 }
 
+
+// ---------------------------------------------------------------------------
+// For modules: ctx.docwiki
+
+const MAX_MODULE_FILE_BYTES = 100 * 1024 * 1024;
+
+/**
+ * What a module can do with DocWiki: send a file straight to it (a scan that
+ * isn't for the books, say), with the address, token and certificate set
+ * under Settings → DocWiki. An admin must allow the module there. Nothing is
+ * kept in Ledger: the module decides whether it keeps its own copy.
+ */
+export function docwikiFor(app: App, moduleId: string) {
+	const ready = async () => {
+		const c = await readDocwikiConfig(app.integrations.dir);
+		if (!docwikiConfigured(c)) throw new HttpError(409, "DocWiki isn't set up; an admin can connect it under Settings → DocWiki", "conflict");
+		if (!c.allow_modules.includes(moduleId)) throw new HttpError(403, "this module isn't allowed to send files to DocWiki; an admin can allow it under Settings → DocWiki", "forbidden");
+		return c;
+	};
+	return {
+		/** { configured, allowed, url, types } for this module. */
+		async status() {
+			const c = await readDocwikiConfig(app.integrations.dir);
+			return { configured: docwikiConfigured(c), allowed: c.allow_modules.includes(moduleId), url: c.url, types: Object.keys(DOCWIKI_TYPES) };
+		},
+		/**
+		 * Sends one file (PDF, JPEG, PNG, TIFF, HEIC) → { id, duplicate, url }, url being the
+		 * document's page in DocWiki. local_only: true keeps it away from Claude there (it is also
+		 * sent that way when Settings → DocWiki says so). Errors carry a status: 409 not set up, 403
+		 * not allowed, 422 a type DocWiki doesn't take, 413 too large, 503 try again later (DocWiki or
+		 * its NAS away), 502 any other refusal (the certificate, the token).
+		 */
+		async send(file: { filename: string; data: Buffer; content_type: string; local_only?: boolean }) {
+			if (!file || typeof file.filename !== "string" || file.filename.trim() === "" || file.filename.length > 255) throw new HttpError(422, "docwiki.send needs a filename", "validation_failed");
+			if (!Buffer.isBuffer(file.data) || file.data.length === 0) throw new HttpError(422, "docwiki.send needs the file's bytes as a Buffer", "validation_failed");
+			if (file.data.length > MAX_MODULE_FILE_BYTES) throw new HttpError(413, "the file is too large for DocWiki", "payload_too_large");
+			const type = String(file.content_type ?? "").toLowerCase().split(";")[0]!.trim();
+			if (!docwikiTakes(type)) throw new HttpError(422, `DocWiki doesn't take ${type || "these"} files (only PDFs and pictures)`, "validation_failed");
+			const c = await ready();
+			try {
+				const r = await upload(c, { filename: file.filename, content_type: type, data: file.data }, c.local_only || file.local_only === true);
+				log.info("docwiki: a module sent a file", { module: moduleId, docwiki_id: r.id, duplicate: r.duplicate });
+				return { ...r, url: `${c.url}/documents/${r.id}` };
+			} catch (e) {
+				if (!(e instanceof DocwikiError)) throw e;
+				if (e.status === 413) throw new HttpError(413, e.message, "payload_too_large");
+				if (e.status === 415 || e.status === 400 || e.status === 422) throw new HttpError(422, e.message, "validation_failed");
+				if (e.retryLater) throw new HttpError(503, e.message, "unavailable");
+				throw new HttpError(502, e.message, "bad_gateway");
+			}
+		},
+	};
+}

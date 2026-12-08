@@ -659,7 +659,9 @@ DocWiki or its NAS is away the documents wait for the next copy; a refused
 token stops automatic copies until a new one is saved. Copies can be marked
 `local_only`, so DocWiki never sends them to Claude. Nothing is deleted from
 DocWiki, and the token is kept with the other integrations, outside the
-backups.
+backups. Modules allowed under **Modules that may send files** can send a
+file straight to DocWiki without keeping it in Ledger (`ctx.docwiki`), e.g.
+Auto sort's scans that aren't for the books.
 
 ### Reconciliation
 

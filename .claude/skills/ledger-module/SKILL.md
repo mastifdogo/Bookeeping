@@ -136,7 +136,9 @@ Decide, and state briefly to the user:
   connections, never the module's own key), mail through `ctx.mail` (Ledger 0.18.3: whichever mailbox the admin
   connected, Proton Mail Bridge or another IMAP/SMTP account, else Gmail;
   use `ctx.gmail` only for Gmail-only features; never
-  your own OAuth/IMAP), and records worth finding through
+  your own OAuth/IMAP), files that belong in the document archive and not
+  the books through `ctx.docwiki` (Ledger 0.44.0, allowed under Settings →
+  DocWiki; never a DocWiki token of the module's own), and records worth finding through
   `ctx.search.provide`. These need Ledger 0.10.0, and the admin must allow
   the module under Settings → LLM API / Mail: say so in the README and show
   `ctx.llm.status()` / `ctx.mail.status()` in the UI when it isn't allowed

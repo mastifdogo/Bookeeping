@@ -710,6 +710,22 @@ can renumber a folder). Reading never marks mail as read. Errors are
 `HttpError`s: 409 not set up, 403 module not allowed, 404 no such message,
 422 bad input, 502 the mail server failed; the messages say where to fix it.
 
+## DocWiki (`ctx.docwiki`)
+
+The document archive set up under **Settings → DocWiki** (Ledger 0.44.0),
+for a file that belongs in DocWiki and not in the books, such as a scanned
+letter. An admin allows each module there. Ledger copies its own Documents to
+DocWiki by itself; a module only needs this to send something it won't file.
+
+```js
+const s = await ctx.docwiki.status(); // { configured, allowed, url, types }
+const r = await ctx.docwiki.send({ filename: "letter.pdf", data: pdfBuffer, content_type: "application/pdf" });
+// → { id, duplicate, url }: 409 not set up, 403 not allowed, 422 type, 413 size, 503 try later, 502 refused
+```
+
+On 503 keep the file (in Documents, or the module's inbox) and say so: it must
+not be lost because DocWiki was away.
+
 ## Gmail (`ctx.gmail`)
 
 An admin connects one Gmail account under **Settings → Mail → Gmail** (Google

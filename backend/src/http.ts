@@ -1826,6 +1826,7 @@ async function docwikiInfo(c: Ctx) {
 		documents: await docwikiCounts(c.app, config),
 		running: c.app.docwiki.running !== null,
 		last_run: c.app.docwiki.last,
+		modules: moduleChoices(c),
 	};
 }
 

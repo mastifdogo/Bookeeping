@@ -87,6 +87,16 @@
 			status = null;
 			notice = 'Disconnected.';
 		});
+	let allowModules = $state<string[]>([]);
+	$effect.pre(() => {
+		allowModules = [...data.info.config.allow_modules];
+	});
+	const saveModules = () =>
+		act(async () => {
+			load(unwrap(await api().PUT('/integrations/docwiki', { body: { allow_modules: allowModules } })));
+			allowModules = [...info.config.allow_modules];
+			notice = 'Saved.';
+		});
 	const toggle = (k: Kind, on: boolean) => (f.kinds = KINDS.map((x) => x.id).filter((x) => (x === k ? on : f.kinds.includes(x))));
 	const when = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleString() : '');
 </script>
@@ -215,6 +225,31 @@
 				</tbody>
 			</table>
 			<p style="margin-bottom:0"><button disabled={busy} onclick={retry}>Try these again</button></p>
+		{/if}
+	</section>
+{/if}
+
+{#if info.config.configured}
+	<section class="card">
+		<h2>Modules that may send files</h2>
+		<p class="muted small">
+			A module allowed here can send a file straight to DocWiki without keeping it in Ledger, for example a scan that
+			isn't for the books.
+		</p>
+		{#if info.modules.length === 0}
+			<p class="muted">No modules are installed.</p>
+		{:else}
+			{#each info.modules as m (m.id)}
+				<label class="inline">
+					<input
+						type="checkbox"
+						checked={allowModules.includes(m.id)}
+						onchange={(e) => (allowModules = e.currentTarget.checked ? [...allowModules, m.id].sort() : allowModules.filter((x) => x !== m.id))}
+					/>
+					{m.name} <span class="muted small">({m.id})</span>
+				</label>
+			{/each}
+			<p style="margin-bottom:0"><button class="primary" disabled={busy} onclick={saveModules}>Save</button></p>
 		{/if}
 	</section>
 {/if}

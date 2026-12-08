@@ -5592,6 +5592,29 @@ test("DocWiki: documents are copied over HTTPS, trusting DocWiki's own root, and
 	await docwikiSweep(app);
 	assert.deepEqual(dw.uploads.at(-1)!.name, "fuel.pdf");
 
+	// Modules: only one an admin allowed may send a file of its own, and nothing is filed in Ledger.
+	await loadModules(t, app, {
+		scanner: `export default function (ctx) {
+			ctx.route("GET", "/dw", () => ctx.docwiki.status());
+			ctx.route("POST", "/dw", (req) => ctx.docwiki.send({ filename: req.body.name, data: Buffer.from(req.body.text), content_type: req.body.type }));
+		}`,
+	});
+	r = await call("GET", "/m/scanner/dw");
+	expectStatus(r, 200);
+	assert.deepEqual([r.json().configured, r.json().allowed], [true, false]);
+	expectStatus(await call("POST", "/m/scanner/dw", { name: "letter.pdf", text: "%PDF-1.4 letter", type: "application/pdf" }), 403);
+	r = await call("PUT", "/integrations/docwiki", { allow_modules: ["scanner"] });
+	assert.deepEqual([r.json().config.allow_modules, r.json().modules.map((m: any) => m.id)], [["scanner"], ["scanner"]]);
+	const docsBefore = await ta.countRows("documents");
+	r = await call("POST", "/m/scanner/dw", { name: "letter.pdf", text: "%PDF-1.4 letter", type: "application/pdf" });
+	expectStatus(r, 200);
+	assert.equal(r.json().url, `${dw.base}/documents/${r.json().id}`);
+	assert.deepEqual([dw.uploads.at(-1)!.name, dw.uploads.at(-1)!.local_only, await ta.countRows("documents")], ["letter.pdf", true, docsBefore]);
+	expectStatus(await call("POST", "/m/scanner/dw", { name: "notes.csv", text: "a,b", type: "text/csv" }), 422);
+	dw.failUploads = 503;
+	expectStatus(await call("POST", "/m/scanner/dw", { name: "two.pdf", text: "%PDF-1.4 two", type: "application/pdf" }), 503);
+	dw.failUploads = null;
+
 	// A new address forgets the token: it only goes to the server it was saved for.
 	r = await call("PUT", "/integrations/docwiki", { url: "https://other.lan" });
 	assert.deepEqual([r.json().config.has_token, r.json().config.configured], [false, false]);

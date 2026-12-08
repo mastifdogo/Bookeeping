@@ -32,6 +32,7 @@ import { moduleValues, saveSettings, type SettingValue } from "./module-settings
 import type { SearchProvider } from "./search.ts";
 import { connectionReady, llmComplete, pickConnection, PROVIDER_INFO, readLlmConfig, type LlmRequest } from "./llm.ts";
 import { gmailFor } from "./gmail.ts";
+import { docwikiFor } from "./docwiki.ts";
 import { mailFor } from "./mail.ts";
 import { documentsFor, type DocumentInfo } from "./documents.ts";
 import { filesFor, type FileSummary } from "./module-files.ts";
@@ -341,6 +342,8 @@ function makeContext(app: App, m: LoadedModule) {
 		 * up, else Gmail. status, search, message, raw, attachment, send.
 		 */
 		mail: mailFor(app, id),
+		/** DocWiki, the document archive set up under Settings → DocWiki (an admin must allow the module there): status(), send(file). */
+		docwiki: docwikiFor(app, id),
 		/**
 		 * Files for and from other modules (statements, bills, receipts,
 		 * transaction lists), without posting anything. Receive them by

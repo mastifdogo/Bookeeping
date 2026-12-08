@@ -3160,6 +3160,7 @@ paths:
                   type: array
                   items: { type: string, enum: [receipt, bill, statement, invoice, other] }
                 local_only: { type: boolean }
+                allow_modules: { type: array, items: { type: string }, description: Modules that may send files to DocWiki themselves (ctx.docwiki) }
       responses:
         '200':
           description: OK
@@ -5530,12 +5531,12 @@ components:
         modules: { type: array, items: { $ref: '#/components/schemas/ModuleChoice' } }
     DocwikiInfo:
       type: object
-      required: [available, config, documents, running, last_run]
+      required: [available, config, documents, running, last_run, modules]
       properties:
         available: { type: boolean }
         config:
           type: object
-          required: [url, has_token, configured, ca, auto, kinds, local_only, auth_failed]
+          required: [url, has_token, configured, ca, auto, kinds, local_only, allow_modules, auth_failed]
           properties:
             url: { type: string }
             has_token: { type: boolean }
@@ -5553,6 +5554,7 @@ components:
               type: array
               items: { type: string, enum: [receipt, bill, statement, invoice, other] }
             local_only: { type: boolean, description: Copies are marked local_only, so DocWiki never sends them to Claude }
+            allow_modules: { type: array, items: { type: string } }
             auth_failed: { type: boolean, description: DocWiki refused the token; automatic copies wait for a new one }
         documents:
           type: object
@@ -5574,6 +5576,14 @@ components:
                   detail: { type: string }
                   at: { type: string, format: date-time }
         running: { type: boolean }
+        modules:
+          type: array
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: { type: string }
+              name: { type: string }
         last_run:
           type: object
           nullable: true

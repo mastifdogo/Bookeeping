@@ -4168,6 +4168,7 @@ export interface components {
                 kinds: ("receipt" | "bill" | "statement" | "invoice" | "other")[];
                 /** @description Copies are marked local_only */
                 local_only: boolean;
+                allow_modules: string[];
                 /** @description DocWiki refused the token; automatic copies wait for a new one */
                 auth_failed: boolean;
             };
@@ -4187,6 +4188,10 @@ export interface components {
                 }[];
             };
             running: boolean;
+            modules: {
+                id: string;
+                name: string;
+            }[];
             last_run: {
                 /** @enum {string} */
                 trigger: "manual" | "automatic";
@@ -8065,6 +8070,8 @@ export interface operations {
                     auto?: boolean;
                     kinds?: ("receipt" | "bill" | "statement" | "invoice" | "other")[];
                     local_only?: boolean;
+                    /** @description Modules that may send files to DocWiki themselves (ctx.docwiki) */
+                    allow_modules?: string[];
                 };
             };
         };

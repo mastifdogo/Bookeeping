@@ -802,6 +802,28 @@ Ids are opaque and tied to the mailbox in use; a stored id can answer 404
 later (the mailbox changed or was renumbered): handle it. Reading never marks
 mail read. Errors: 409 not set up, 403 not allowed, 404, 422, 502.
 
+### ctx.docwiki (Ledger ≥ 0.44.0)
+
+DocWiki is the owner's document archive (mastifdogo/DMS), connected under
+Settings → DocWiki; Ledger copies its Documents there by itself. `ctx.docwiki`
+is for a file that should go to DocWiki **instead of** Ledger, e.g. a scan
+that isn't for the books: send it, then don't file it in Documents (or remove
+the document you filed). The admin allows each module under Settings →
+DocWiki; never ask for DocWiki's address or a token of your own. Feature-detect
+with `if (ctx.docwiki)` to keep `"ledger"` lower.
+
+```js
+const st = await ctx.docwiki.status(); // { configured, allowed, url, types: ["application/pdf", "image/jpeg", …] }
+const r = await ctx.docwiki.send({ filename, data: Buffer, content_type: "application/pdf", local_only? }); // → { id, duplicate, url }
+```
+
+`url` is the document's page in DocWiki (open it in a new tab; a browser
+needs DocWiki's certificate installed). `duplicate: true` is a success: DocWiki
+had that file already. `local_only: true` keeps it away from Claude there.
+Errors: 409 not set up, 403 not allowed, 422 a type DocWiki doesn't take
+(only PDFs and pictures), 413 too large, **503 try again later** (DocWiki or
+its NAS away: keep the file and say so, never drop it), 502 any other refusal.
+
 ### ctx.gmail (Ledger ≥ 0.10.0)
 
 **Never implement OAuth, IMAP or an Apps Script bridge for Gmail.** The admin
