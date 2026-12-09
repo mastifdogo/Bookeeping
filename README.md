@@ -786,11 +786,12 @@ what the module does, then installs its latest release. A module runs inside
 Ledger and appears in the sidebar. It can read the books and post entries,
 but it can't edit or delete posted ones. Writing a module:
 [docs/MODULES.md](docs/MODULES.md); a small working module to start from is
-in `.claude/skills/ledger-module/template/`. To have an LLM write one, paste
+in `tools/modules/template/`. To have an LLM write one, paste
 [docs/MODULE_LLM_CONTEXT.md](docs/MODULE_LLM_CONTEXT.md) into the chat and
-describe the module. In Claude Code on this repository, the `ledger-module`
-skill (`.claude/skills/ledger-module/`) scaffolds, checks and publishes
-modules.
+describe the module. In Claude Code, the `ledger-module` skill from the
+[mastifdogo/claudeskills](https://github.com/mastifdogo/claudeskills)
+marketplace (enabled in this repository's `.claude/settings.json`)
+scaffolds, checks and publishes modules.
 
 ### Reports
 

@@ -1,9 +1,9 @@
 // Checks a Ledger module the way Ledger will treat it, then (with a database)
 // runs it inside a real Ledger and calls its endpoints.
 //
-//   node .claude/skills/ledger-module/scripts/check-module.ts <module-dir>
+//   node tools/modules/check-module.ts <module-dir>
 //   TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/postgres \
-//     node .claude/skills/ledger-module/scripts/check-module.ts <module-dir> [--version v0.9.1] [--serve 8099]
+//     node tools/modules/check-module.ts <module-dir> [--version v0.9.1] [--serve 8099]
 //
 // --serve keeps the module running afterwards on that port so its UI can be
 // opened (e.g. with Playwright): it prints the session cookie to send.
@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AddressInfo } from "node:net";
 
-const repo = path.resolve(import.meta.dirname, "..", "..", "..", "..");
+const repo = path.resolve(import.meta.dirname, "..", "..");
 const src = (f: string) => path.join(repo, "backend", "src", f);
 const { validateManifest, compatible, builtFor } = await import(src("modules.ts"));
 const { ONE_FILE_STORE_SINCE } = await import(src("module-storage.ts"));

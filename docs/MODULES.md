@@ -7,8 +7,8 @@ GitHub repository. You install it from **Settings → Modules** by entering
 updated together with Ledger itself.
 
 To start a new one, run
-`sh .claude/skills/ledger-module/scripts/new-module.sh <dir> <id> "<Name>"`,
-which copies a small working module (`.claude/skills/ledger-module/template/`)
+`sh tools/modules/new-module.sh <dir> <id> "<Name>"`,
+which copies a small working module (`tools/modules/template/`)
 into a new directory for its own repository. To have an LLM write one, paste
 [MODULE_LLM_CONTEXT.md](MODULE_LLM_CONTEXT.md) into the chat, followed by
 what the module should do.
@@ -1218,7 +1218,7 @@ read/write access to everything the module creates.
 
 ## Developing locally
 
-**Checking a module.** `node .claude/skills/ledger-module/scripts/check-module.ts <dir>`
+**Checking a module.** `node tools/modules/check-module.ts <dir>`
 validates the manifest the way Ledger does and checks files, imports and
 migrations. With `TEST_DATABASE_URL` set to a PostgreSQL superuser URL, it
 also loads the module into a real Ledger in a scratch database and calls its

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Creates a new Ledger module from the skill's template.
+# Creates a new Ledger module from tools/modules/template.
 #   new-module.sh <target-dir> <id> "<Name>" ["<one-line description>"] ["<sidebar label>"]
 # id: 2-32 chars, lowercase letters, digits, '-', starting with a letter.
 set -eu
@@ -9,7 +9,7 @@ desc=${4:-"$name for Ledger."}
 label=${5:-$name}
 printf '%s' "$id" | grep -Eq '^[a-z][a-z0-9-]{1,31}$' || { echo "bad id: $id" >&2; exit 2; }
 [ ! -e "$dir" ] || [ -z "$(ls -A "$dir" 2>/dev/null)" ] || { echo "$dir exists and is not empty" >&2; exit 2; }
-here=$(cd "$(dirname "$0")/.." && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$dir"
 cp -R "$here/template/." "$dir/"
 schema="mod_$(printf '%s' "$id" | tr '-' '_')"
