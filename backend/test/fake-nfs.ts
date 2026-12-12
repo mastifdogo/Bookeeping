@@ -15,11 +15,17 @@ export interface FakeNfs {
 	uids: number[];
 	/** Sessions started and destroyed. */
 	sessions: { created: number; destroyed: number };
+	/** The client's port of every connection. */
+	ports: number[];
 	close(): Promise<void>;
 }
 
-/** Options: minor = the NFSv4 minor version it speaks (to test a server without 4.2). */
-export async function startFakeNfs(root: string, opts: { minor?: number } = {}): Promise<FakeNfs> {
+/**
+ * Options: minor = the NFSv4 minor version it speaks (to test a server without
+ * 4.2); secure = refuse connections from ports above 1023 with NFS4ERR_PERM, as
+ * NFS servers do unless they allow non-root mounts.
+ */
+export async function startFakeNfs(root: string, opts: { minor?: number; secure?: boolean } = {}): Promise<FakeNfs> {
 	const handles = new Map<string, string>(); // hex handle -> local path
 	const byPath = new Map<string, Buffer>();
 	let next = 1;
@@ -71,9 +77,10 @@ export async function startFakeNfs(root: string, opts: { minor?: number } = {}):
 		return { size: set.has(4) ? v.u64() : null };
 	};
 
-	async function compound(r: XdrReader): Promise<Buffer> {
+	async function compound(r: XdrReader, from: number): Promise<Buffer> {
 		r.string(); // tag
 		const minor = r.u32();
+		if (opts.secure && from >= 1024) return new XdrWriter().u32(1).string("").u32(0).buffer();
 		const n = r.u32();
 		const out = new XdrWriter();
 		const results: Buffer[] = [];
@@ -282,7 +289,7 @@ export async function startFakeNfs(root: string, opts: { minor?: number } = {}):
 		return Buffer.concat([out.buffer(), ...results]);
 	}
 
-	async function handle(rec: Buffer): Promise<Buffer> {
+	async function handle(rec: Buffer, from: number): Promise<Buffer> {
 		const r = new XdrReader(rec);
 		const xid = r.u32();
 		r.u32(), r.u32();
@@ -301,10 +308,13 @@ export async function startFakeNfs(root: string, opts: { minor?: number } = {}):
 		if (prog !== 100003) return head.u32(1).buffer();
 		if (vers !== 4) return head.u32(2).u32(3).u32(3).buffer();
 		head.u32(0);
-		return Buffer.concat([head.buffer(), proc === 1 ? await compound(r) : Buffer.alloc(0)]);
+		return Buffer.concat([head.buffer(), proc === 1 ? await compound(r, from) : Buffer.alloc(0)]);
 	}
 
+	const ports: number[] = [];
 	const srv = net.createServer((sock) => {
+		const from = sock.remotePort ?? 0;
+		ports.push(from);
 		let buf = Buffer.alloc(0);
 		// Calls are answered in order, one at a time.
 		let chain = Promise.resolve();
@@ -316,7 +326,7 @@ export async function startFakeNfs(root: string, opts: { minor?: number } = {}):
 				const rec = buf.subarray(4, 4 + len);
 				buf = buf.subarray(4 + len);
 				chain = chain.then(async () => {
-					const out = await handle(rec);
+					const out = await handle(rec, from);
 					const h = Buffer.alloc(4);
 					h.writeUInt32BE((0x80000000 | out.length) >>> 0);
 					if (!sock.destroyed) sock.write(Buffer.concat([h, out]));
@@ -327,5 +337,5 @@ export async function startFakeNfs(root: string, opts: { minor?: number } = {}):
 	});
 	await new Promise<void>((res) => srv.listen(0, "127.0.0.1", res));
 	const port = (srv.address() as net.AddressInfo).port;
-	return { port, uids, sessions, close: () => new Promise<void>((res) => srv.close(() => res())) };
+	return { port, uids, sessions, ports, close: () => new Promise<void>((res) => srv.close(() => res())) };
 }

@@ -335,15 +335,23 @@ the server. Settings are kept in `/var/lib/ledger/backup/` (main books) and
     2049 only: no portmapper or mountd), so nothing is mounted and it works
     in unprivileged containers. NFS has no password, so on the NAS:
     - turn on NFSv4 (TrueNAS: System → Services → NFS; it serves 4.2);
-    - allow connections from non-reserved ports: TrueNAS **Allow non-root
-      mount**, or `insecure` in `/etc/exports` (Ledger runs as an ordinary
-      user and can't use ports below 1024);
     - limit the export to the container's IP address (Hosts/Networks);
-    - set **Mapall User/Group** to a NAS user that owns the dataset, or enter
-      that user's ids in Ledger.
+    - set **Mapall User/Group** to a NAS user of its own that owns only that
+      dataset, or enter that user's ids in Ledger;
+    - add a periodic ZFS snapshot task on the dataset: Ledger can delete
+      backups on the export (it removes old ones), but not snapshots, so they
+      protect the backups even if Ledger is compromised.
+
+    Leave **Allow non-root mount** (`insecure`) off: it applies to every
+    export on the NAS. Ledger connects from a reserved port (665–1023), as
+    the kernel's own NFS client does: `ledger.service` and the backup units
+    give it `CAP_NET_BIND_SERVICE` and no other capability. If **Test** says
+    it connected from an ordinary port, the units are older than 0.42.1:
+    update Ledger (or rerun `install.sh`).
 
     Only an admin of the main books can choose an NFS export (anyone who can
-    reach it can write as any user id). Servers without NFS 4.2 (NFSv3 or 4.0
+    reach it can write as any user id). The traffic is not encrypted (NFS
+    with `sec=sys`): keep the NAS and Ledger on a network you trust. Servers without NFS 4.2 (NFSv3 or 4.0
     only) are not supported.
     Or
   - **Folder mounted into this container**: a directory such as

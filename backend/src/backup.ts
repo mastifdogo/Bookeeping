@@ -26,7 +26,7 @@ import { listTree } from "./module-storage.ts";
 import { closeLedgerNotice, postLedgerNotice } from "./dashboard.ts";
 import { ConflictError, ValidationError } from "./errors.ts";
 import { log } from "./log.ts";
-import { NF4DIR, NF4REG, NfsClient, withNfs } from "./nfs.ts";
+import { NF4DIR, NF4REG, NfsClient, usedReservedPort, withNfs } from "./nfs.ts";
 import { dueSlot, isTimeZone, nextScheduledTime, readSmallFile, writeFileAtomic } from "./update.ts";
 
 export const CONFIG_FILE = "config.json";
@@ -801,10 +801,14 @@ async function testNfs(t: ShareTarget, workDir: string): Promise<{ ok: boolean; 
 				await fsp.rm(probe, { force: true });
 			}
 			const free = await c.freeBytes(dir).catch(() => null);
-			return { ok: true, message: `${shareLabel(t)} is writable${free !== null ? `; ${(free / 1024 ** 3).toFixed(1)} GiB free` : ""}.`, free_bytes: free };
+			const port = usedReservedPort() === false ? " Ledger connected from an ordinary port (its service lacks CAP_NET_BIND_SERVICE), so the NAS has to allow non-root mounts." : "";
+			return { ok: true, message: `${shareLabel(t)} is writable${free !== null ? `; ${(free / 1024 ** 3).toFixed(1)} GiB free` : ""}.${port}`, free_bytes: free };
 		});
 	} catch (e) {
-		return { ok: false, message: `Can't write to ${shareLabel(t)}: ${(e as Error).message}`, free_bytes: null };
+		const msg = (e as Error).message;
+		// A server that only takes reserved ports answers a connection from another with "not permitted" or a refused credential.
+		const hint = usedReservedPort() === false && /not permitted|credentials rejected|too weak/.test(msg) ? " Ledger could only connect from an ordinary port (its service lacks CAP_NET_BIND_SERVICE): allow non-root mounts on the NAS, or update Ledger's systemd units." : "";
+		return { ok: false, message: `Can't write to ${shareLabel(t)}: ${msg}${hint}`, free_bytes: null };
 	}
 }
 

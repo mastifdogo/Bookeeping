@@ -10,15 +10,18 @@ import { withNfs } from "../src/nfs.ts";
 import { checkShare, defaultConfig, fetchShareBackup, listShareDumps, nfsPlaceChanged, shareLabel, testShare, type ShareTarget } from "../src/backup.ts";
 import { ValidationError } from "../src/errors.ts";
 
-async function setup(t: import("node:test").TestContext, minor?: number) {
+async function setup(t: import("node:test").TestContext, minor?: number, secure?: boolean) {
 	const root = await mkdtemp(path.join(tmpdir(), "ledger-nfs-"));
 	const exp = path.join(root, "server", "mnt", "tank", "backups");
 	const work = path.join(root, "work");
 	await mkdir(exp, { recursive: true });
-	const srv = await startFakeNfs(path.join(root, "server"), { minor });
+	const srv = await startFakeNfs(path.join(root, "server"), { minor, secure });
 	const prev = process.env.LEDGER_NFS_PORT;
+	const prevResv = process.env.LEDGER_NFS_RESERVED_PORT;
 	process.env.LEDGER_NFS_PORT = String(srv.port);
 	t.after(async () => {
+		if (prevResv === undefined) delete process.env.LEDGER_NFS_RESERVED_PORT;
+		else process.env.LEDGER_NFS_RESERVED_PORT = prevResv;
 		if (prev === undefined) delete process.env.LEDGER_NFS_PORT;
 		else process.env.LEDGER_NFS_PORT = prev;
 		await srv.close();
@@ -119,4 +122,48 @@ test("NFS: a server that isn't there", async (t) => {
 	assert.equal(r.ok, false);
 	assert.match(r.message, /refused the connection/);
 	assert.deepEqual(await listShareDumps(share, work), []);
+});
+
+// Whether this test run may open reserved ports (root, or CAP_NET_BIND_SERVICE).
+async function canBindReserved(): Promise<boolean> {
+	const net = await import("node:net");
+	return new Promise((resolve) => {
+		const srv = net.createServer();
+		srv.once("error", () => resolve(false));
+		srv.listen(0, "127.0.0.1", () => {
+			const c = net.connect({ host: "127.0.0.1", port: (srv.address() as import("node:net").AddressInfo).port, localPort: 1000 + Math.floor(Math.random() * 23) });
+			c.once("connect", () => (c.destroy(), srv.close(), resolve(true)));
+			c.once("error", (e: NodeJS.ErrnoException) => (srv.close(), resolve(e.code === "EADDRINUSE")));
+		});
+	});
+}
+
+test("NFS: connects from a reserved port, as servers expect", async (t) => {
+	const { work, srv, share } = await setup(t, undefined, true);
+	if (!(await canBindReserved())) {
+		// Without the capability: an ordinary port, refused, with a hint.
+		const r = await testShare(share, work);
+		assert.equal(r.ok, false);
+		assert.match(r.message, /not permitted.*CAP_NET_BIND_SERVICE/);
+		return;
+	}
+	const r = await testShare(share, work);
+	assert.equal(r.ok, true, r.message);
+	assert.doesNotMatch(r.message, /ordinary port/);
+	assert.ok(srv.ports.length > 0 && srv.ports.every((p) => p >= 665 && p <= 1023), String(srv.ports));
+});
+
+test("NFS: without a reserved port", async (t) => {
+	const { work, srv, share } = await setup(t, undefined, true);
+	process.env.LEDGER_NFS_RESERVED_PORT = "0";
+	let r = await testShare(share, work);
+	assert.equal(r.ok, false);
+	assert.match(r.message, /not permitted.*allow non-root mounts on the NAS/);
+	assert.ok(srv.ports.every((p) => p >= 1024));
+	// A server that allows non-root mounts takes it, and the test says so.
+	const other = await setup(t);
+	process.env.LEDGER_NFS_RESERVED_PORT = "0";
+	r = await testShare(other.share, other.work);
+	assert.equal(r.ok, true, r.message);
+	assert.match(r.message, /ordinary port.*non-root mounts/);
 });

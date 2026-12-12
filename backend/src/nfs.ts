@@ -5,9 +5,15 @@
 // talks the protocol itself, the way smbclient does for SMB: one TCP
 // connection to port 2049, a session (EXCHANGE_ID, CREATE_SESSION), then
 // COMPOUND calls that each start with SEQUENCE. Credentials are AUTH_SYS (a
-// uid and gid, no password), sent from an ordinary (non-reserved) port, so the
-// export must allow that: "Allow non-root mount" / insecure, and usually a
-// Mapall user so the files belong to one NAS user whatever uid is sent.
+// uid and gid, no password), usually with a Mapall user on the NAS so the
+// files belong to one NAS user whatever uid is sent.
+//
+// NFS servers only accept connections from a reserved port (below 1024) unless
+// told otherwise ("Allow non-root mount" / insecure, which then applies to
+// every export). So Ledger connects from one, as the kernel's own client does:
+// its services are given CAP_NET_BIND_SERVICE (and no other capability) for
+// that. Where it lacks it (a development machine), it falls back to an
+// ordinary port, and the NAS must allow non-root mounts.
 
 import net from "node:net";
 import os from "node:os";
@@ -17,6 +23,21 @@ const NFS = 100003;
 
 /** The server's NFS port: 2049 (LEDGER_NFS_PORT only for tests). */
 const nfsPort = () => Number(process.env.LEDGER_NFS_PORT) || 2049;
+
+/** Reserved ports to connect from, as Linux's NFS client uses: 665 to 1023. */
+const RESV_MIN = 665;
+const RESV_MAX = 1023;
+
+/**
+ * Whether this process may connect from a reserved port: null until tried.
+ * LEDGER_NFS_RESERVED_PORT=0 turns it off (tests).
+ */
+let reservedPorts: boolean | null = null;
+
+/** Whether the last connection came from a reserved port (null before any). */
+export function usedReservedPort(): boolean | null {
+	return process.env.LEDGER_NFS_RESERVED_PORT === "0" ? false : reservedPorts;
+}
 
 // ---------------------------------------------------------------------------
 // XDR
@@ -145,9 +166,36 @@ class RpcConnection {
 		sock.on("close", () => this.fail(new Error(`NFS: the server at ${host}:${port} closed the connection`)));
 	}
 
-	static open(host: string, port: number, timeoutMs = 15_000): Promise<RpcConnection> {
+	/**
+	 * Connects from a reserved port where this process may (trying others
+	 * while one is taken), otherwise from an ordinary one.
+	 */
+	static async open(host: string, port: number, timeoutMs = 15_000): Promise<RpcConnection> {
+		if (process.env.LEDGER_NFS_RESERVED_PORT !== "0" && reservedPorts !== false) {
+			const start = RESV_MIN + Math.floor(Math.random() * (RESV_MAX - RESV_MIN + 1));
+			for (let k = 0; k < 40; k++) {
+				const localPort = RESV_MIN + ((start - RESV_MIN + k * 37) % (RESV_MAX - RESV_MIN + 1));
+				try {
+					const c = await RpcConnection.openFrom(host, port, timeoutMs, localPort);
+					reservedPorts = true;
+					return c;
+				} catch (e) {
+					const code = (e as { code?: string }).code;
+					if (code === "EADDRINUSE" || code === "EADDRNOTAVAIL") continue;
+					if (code === "EACCES" || code === "EPERM") {
+						reservedPorts = false;
+						break;
+					}
+					throw e;
+				}
+			}
+		}
+		return RpcConnection.openFrom(host, port, timeoutMs);
+	}
+
+	private static openFrom(host: string, port: number, timeoutMs: number, localPort?: number): Promise<RpcConnection> {
 		return new Promise((resolve, reject) => {
-			const sock = net.connect({ host: host.replace(/^\[|\]$/g, ""), port });
+			const sock = net.connect({ host: host.replace(/^\[|\]$/g, ""), port, ...(localPort ? { localPort } : {}) });
 			const timer = setTimeout(() => {
 				sock.destroy();
 				reject(new Error(`NFS: ${host} didn't answer on port ${port}`));
@@ -160,7 +208,11 @@ class RpcConnection {
 			});
 			sock.once("error", (e) => {
 				clearTimeout(timer);
-				reject(netError(e, host, port));
+				sock.destroy();
+				const code = (e as NodeJS.ErrnoException).code;
+				// Binding the local port: the caller tries another, or an ordinary one.
+				if (localPort && (code === "EADDRINUSE" || code === "EADDRNOTAVAIL" || code === "EACCES" || code === "EPERM")) reject(e);
+				else reject(netError(e, host, port));
 			});
 		});
 	}
@@ -256,7 +308,7 @@ class RpcConnection {
 
 const AUTH_STAT: Record<number, string> = {
 	1: "bad credentials",
-	2: "credentials rejected; the export may only allow connections from a reserved port: allow non-root mounts (insecure) on the NAS",
+	2: "credentials rejected; the export may only allow connections from a reserved port: allow non-root mounts (insecure) on the NAS, or give Ledger's services CAP_NET_BIND_SERVICE",
 	3: "bad verifier",
 	4: "verifier rejected",
 	5: "credentials too weak; the export may need AUTH_SYS (sys) security",
@@ -322,7 +374,7 @@ const NF4REG = 1;
 const NF4DIR = 2;
 
 const NFS4ERR: Record<number, string> = {
-	1: "not permitted (allow non-root mounts on the NAS, and check the export's owner or Mapall user)",
+	1: "not permitted (check the export's owner or Mapall user)",
 	2: "not found",
 	5: "I/O error on the server",
 	13: "permission denied (check the export's owner or Mapall user)",
@@ -504,9 +556,10 @@ export class NfsClient {
 		const r = await this.rpc.call(NFS, 4, 1, w.buffer(), this.auth, timeoutMs);
 		const st = r.u32();
 		r.string(); // tag
-		r.u32(); // number of results
+		const count = r.u32();
 		// A failed COMPOUND still carries the results up to the failing operation: Results.next reports it.
-		if (st === 10021) throw new NfsError(st, what);
+		// With none (e.g. refused outright, as from a port the server doesn't accept), the status says why.
+		if (st === 10021 || (st !== 0 && count === 0)) throw new NfsError(st, what);
 		return new Results(r, what);
 	}
 

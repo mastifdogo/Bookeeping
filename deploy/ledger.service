@@ -56,8 +56,10 @@ SystemCallFilter=@system-service @pkey
 SystemCallFilter=~@privileged @resources
 # A filtered call fails with EPERM instead of killing the service.
 SystemCallErrorNumber=EPERM
-CapabilityBoundingSet=
-AmbientCapabilities=
+# Only CAP_NET_BIND_SERVICE: backups to an NFS export connect from a reserved
+# port (below 1024), as NFS servers expect unless they allow non-root mounts.
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 [Install]
 WantedBy=multi-user.target

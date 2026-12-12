@@ -406,15 +406,16 @@
 				<summary class="small">Setting up the export (TrueNAS and others)</summary>
 				<ol class="small">
 					<li>Turn on NFSv4 for the NFS service (TrueNAS: <strong>System → Services → NFS</strong>, enable NFSv4). Ledger needs NFS 4.2.</li>
-					<li>
-						Allow connections from ordinary ports: TrueNAS <strong>Allow non-root mount</strong> in the NFS service, or the
-						<code>insecure</code> option in <code>/etc/exports</code> elsewhere.
-					</li>
 					<li>Limit the export to this container's IP address (TrueNAS: <strong>Hosts</strong> or <strong>Networks</strong>).</li>
 					<li>
-						Set <strong>Mapall User/Group</strong> to a NAS user that owns the dataset, so the files belong to it whatever ids are
-						sent; or put that user's ids above.
+						Set <strong>Mapall User/Group</strong> to a NAS user of its own that owns only this dataset, so the files belong to it
+						whatever ids are sent; or put that user's ids above.
 					</li>
+					<li>
+						Leave <strong>Allow non-root mount</strong> off: Ledger connects from a reserved port, as the NAS expects. (If
+						<strong>Test</strong> says it used an ordinary port, its systemd units are out of date.)
+					</li>
+					<li>Add a periodic ZFS snapshot task on the dataset, so a backup deleted over NFS can still be got back.</li>
 					<li>Press <strong>Test</strong> below.</li>
 				</ol>
 			</details>
