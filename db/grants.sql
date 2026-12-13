@@ -57,6 +57,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE  ON document_tags, document_extractions    
 -- Read-only, so pg_dump (run as this role for backups) can include it.
 GRANT SELECT, INSERT, UPDATE, DELETE  ON bills                                   TO :"app_role";
 GRANT SELECT, INSERT, UPDATE, DELETE  ON docwiki_copies                          TO :"app_role";
+GRANT SELECT, INSERT, UPDATE          ON projects                                TO :"app_role";
 GRANT SELECT                          ON schema_migrations                       TO :"app_role";
 
 -- Identity columns draw from sequences (SELECT lets pg_dump read them for backups).

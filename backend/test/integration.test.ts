@@ -5619,3 +5619,49 @@ test("DocWiki: documents are copied over HTTPS, trusting DocWiki's own root, and
 	r = await call("PUT", "/integrations/docwiki", { url: "https://other.lan" });
 	assert.deepEqual([r.json().config.has_token, r.json().config.configured], [false, false]);
 });
+
+test("projects: one list for Ledger and its modules (ctx.projects), closed never deleted", async (t) => {
+	const ta = await setupTestApp(t);
+	if (!ta) return;
+	const { app, call } = ta;
+	const acme = (await call("POST", "/entities", { name: "Acme", is_customer: true })).json();
+	const hydro = (await call("POST", "/entities", { name: "Hydro One", is_vendor: true })).json();
+	let r = await call("POST", "/projects", { name: "Website", entity_id: acme.id, code: "J-12" });
+	expectStatus(r, 201);
+	const web = r.json();
+	assert.deepEqual([web.customer, web.status, web.module_id], [{ id: acme.id, name: "Acme" }, "active", ""]);
+	expectStatus(await call("POST", "/projects", { name: " website ", entity_id: acme.id }), 409);
+	expectStatus(await call("POST", "/projects", { name: "Website" }), 201); // internal: another customer
+	expectStatus(await call("POST", "/projects", { name: "Power", entity_id: hydro.id }), 422); // not a customer
+	expectStatus(await call("POST", "/projects", { name: "" }), 422);
+	expectStatus(await call("POST", "/projects", { name: "X", color: "red" }), 422);
+	expectStatus(await call("GET", "/projects/999"), 404);
+	await loadModules(t, app, {
+		sales: {
+			manifest: {},
+			code: `export default function (ctx) {
+				const heard = [];
+				ctx.projects.onChange((c) => heard.push(c.action + ":" + (c.module_id ?? "person")));
+				ctx.route("POST", "/run", async () => {
+					const acme = await ctx.entities.find("Acme");
+					const a = await ctx.projects.ensure("Mobile app", acme.id);
+					const b = await ctx.projects.ensure("mobile app", acme.id);
+					const found = await ctx.projects.find("WEBSITE", acme.id);
+					const internal = await ctx.projects.list({ entity_id: 0 });
+					return { same: a.id === b.id, by: a.module_id, found: found?.code, internal: internal.map((p) => p.name) };
+				});
+				ctx.route("GET", "/heard", async () => heard);
+			}`,
+		},
+	});
+	r = await call("POST", "/m/sales/run", {});
+	expectStatus(r, 200);
+	assert.deepEqual(r.json(), { same: true, by: "sales", found: "J-12", internal: ["Website"] });
+	r = await call("PATCH", `/projects/${web.id}`, { status: "closed" });
+	assert.equal(r.json().status, "closed");
+	assert.deepEqual((await call("GET", `/projects?entity_id=${acme.id}`)).json().data.map((p: { name: string }) => p.name), ["Mobile app"]);
+	assert.equal((await call("GET", "/projects?status=all")).json().data.length, 3);
+	expectStatus(await call("GET", "/projects?status=gone"), 422);
+	await new Promise((res) => setTimeout(res, 50));
+	assert.deepEqual((await call("GET", "/m/sales/heard")).json(), ["created:sales", "updated:person"]);
+});

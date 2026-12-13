@@ -11,6 +11,7 @@ export type Schemas = components['schemas'];
 export type Account = Schemas['Account'];
 export type AccountKind = Schemas['AccountKind'];
 export type Entity = Schemas['Entity'];
+export type Project = Schemas['Project'];
 /** Tags for bank-type accounts, and the account type each belongs to. */
 export const ACCOUNT_KINDS: { value: AccountKind; label: string; type: Schemas['AccountType'] }[] = [
 	{ value: 'chequing', label: 'Chequing', type: 'asset' },

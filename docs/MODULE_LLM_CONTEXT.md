@@ -920,6 +920,35 @@ hand each other entity lists as files of kind `entity` (`ctx.files`, with
 `customer` and `vendor`): `meta.columns` may name a `role` column
 ("customer", "vendor" or "both").
 
+### ctx.projects (Ledger ≥ 0.46.0)
+
+Projects: **one list shared by Ledger and every module**, per organization,
+like customers and vendors. A project is a piece of work, for one customer
+(`entity_id`) or none (internal work). Invoices, quotes, logged hours and
+costs belong to one by keeping the project's `id` in the module's own
+tables; never keep a projects table of your own. People manage the list on
+Ledger's Projects page.
+
+```js
+await ctx.projects.list({ entity_id, status: "active", q });  // → [project]; status "active" (default) | "closed" | "all"; entity_id 0: no customer
+await ctx.projects.get(id);                                  // → project (404 if none)
+await ctx.projects.find("Website", entityId);                // → project or null (name, any capitals; entityId null: no customer)
+await ctx.projects.create({ name, entity_id?, code?, notes?, status? }); // 409 if the customer has one of that name
+await ctx.projects.update(id, { name, entity_id, code, notes, status: "closed" });
+await ctx.projects.ensure("Website", entityId, { code });     // finds it (opening a closed one again) or creates it
+ctx.projects.onChange(({ project_id, action, module_id }) => …); // "created" | "updated", by anyone; skip module_id === ctx.id
+```
+
+Project: `{ id, name, entity_id, customer: { id, name } | null, code, notes,
+status, module_id, created_at, updated_at }`. Names are unique per customer
+(any capitals). Projects are closed, never deleted: keep showing a closed
+project on what was recorded for it, but don't offer it for new work. The
+customer must be an active entity that is a customer. A module that has its
+own projects moves them across in a step the user approves (match by name
+and customer with `find`, `ensure` the rest, keep the id), and reads names
+and customers from `ctx.projects` from then on. Feature-detect
+(`ctx.projects` is undefined before 0.46.0) to keep working on older Ledgers.
+
 ### ctx.storage: gone for new modules (Ledger 0.27.0)
 
 Before 0.27.0 a module could keep files in a folder of its own. **It no

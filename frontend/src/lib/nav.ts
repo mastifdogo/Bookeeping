@@ -151,6 +151,14 @@ const CORE: Omit<NavItem, 'hidden' | 'iconFill' | 'iconUrl'>[] = [
 		kind: 'core'
 	},
 	{
+		id: 'core:projects',
+		href: '/projects',
+		label: 'Projects',
+		exact: false,
+		icon: 'M3 7h18v13H3zM8 7V4h8v3M3 12h18',
+		kind: 'core'
+	},
+	{
 		id: 'core:bills',
 		href: '/bills',
 		label: 'Bills',

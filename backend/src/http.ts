@@ -150,6 +150,7 @@ import {
 } from "./orgs.ts";
 import { createEntity, getEntity, listEntities, updateEntity, type EntityInput, type EntityRole } from "./entities.ts";
 import { entityAccount, postEntityPayment } from "./entity-accounts.ts";
+import { createProject, getProject, listProjects, updateProject, type ProjectInput, type ProjectStatus } from "./projects.ts";
 import { MultipartError, formDataBoundary, parseHeaderParams, parseMultipart } from "./multipart.ts";
 import { CONTENT_TYPES, staticHandler } from "./static.ts";
 import { promises as fsp } from "node:fs";
@@ -1050,6 +1051,37 @@ async function handleGetEntity(c: Ctx): Promise<void> {
 
 async function handleUpdateEntity(c: Ctx): Promise<void> {
 	writeJSON(c.res, 200, await updateEntity(c.app, entityIdParam(c), await decodeBody(c, true, entityBody)));
+}
+
+function projectIdParam(c: Ctx): number {
+	const n = /^[1-9][0-9]{0,15}$/.test(c.params.projectId ?? "") ? Number(c.params.projectId) : NaN;
+	if (!Number.isSafeInteger(n)) throw new NotFoundError();
+	return n;
+}
+
+const projectBody = (v: unknown) => (v && typeof v === "object" && !Array.isArray(v) ? (plainJson(v) as ProjectInput) : ({} as ProjectInput));
+
+async function handleListProjects(c: Ctx): Promise<void> {
+	const v = new ValidationError();
+	const status = c.query.get("status") || "active";
+	if (!["active", "closed", "all"].includes(status)) v.add("status", "must be active, closed or all");
+	const entity = c.query.get("entity_id") ?? "";
+	const entityId = entity === "" ? null : atoi(entity);
+	if (entity !== "" && (entityId === null || entityId < 0)) v.add("entity_id", "must be a customer's id, or 0 for projects with no customer");
+	v.throwIfAny();
+	writeJSON(c.res, 200, { data: await listProjects(c.app, { status: status as ProjectStatus | "all", entity_id: entityId, q: (c.query.get("q") ?? "").slice(0, 200) || null }) });
+}
+
+async function handleCreateProject(c: Ctx): Promise<void> {
+	writeJSON(c.res, 201, await createProject(c.app, await decodeBody(c, true, projectBody)));
+}
+
+async function handleGetProject(c: Ctx): Promise<void> {
+	writeJSON(c.res, 200, await getProject(c.app, projectIdParam(c)));
+}
+
+async function handleUpdateProject(c: Ctx): Promise<void> {
+	writeJSON(c.res, 200, await updateProject(c.app, projectIdParam(c), await decodeBody(c, true, projectBody)));
 }
 
 /** The customer's or vendor's own account in a currency, made when they have none. */
@@ -2689,6 +2721,10 @@ const ROUTES: Route[] = [
 	route("PATCH", "/entities/:entityId", true, handleUpdateEntity),
 	route("POST", "/entities/:entityId/account", true, handleEntityAccount),
 	route("POST", "/entities/:entityId/payments", true, handleEntityPayment),
+	route("GET", "/projects", true, handleListProjects),
+	route("POST", "/projects", true, handleCreateProject),
+	route("GET", "/projects/:projectId", true, handleGetProject),
+	route("PATCH", "/projects/:projectId", true, handleUpdateProject),
 	route("GET", "/bills", true, handleListBills),
 	route("POST", "/bills", true, handleCreateBill),
 	route("GET", "/bills/:billId", true, handleGetBill),
