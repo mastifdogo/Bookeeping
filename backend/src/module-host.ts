@@ -27,6 +27,7 @@ import { getReconciliation, listReconciliations } from "./reconcile.ts";
 import { startReconciliation, type ReconciliationStart } from "./statement-reading.ts";
 import { paymentsOf, relateEntries, relatedEntries, unrelateEntries } from "./related.ts";
 import { createEntity, ensureEntity, findEntity, getEntity, listEntities, updateEntity, type EntityInput, type EntityRole } from "./entities.ts";
+import { createProject, ensureProject, findProject, getProject, listProjects, updateProject, type ProjectChange, type ProjectFilter, type ProjectInput } from "./projects.ts";
 import { entityAccount, postEntityPayment } from "./entity-accounts.ts";
 import { moduleValues, saveSettings, type SettingValue } from "./module-settings.ts";
 import type { SearchProvider } from "./search.ts";
@@ -104,6 +105,8 @@ export interface LoadedModule {
 	tagListeners: ((change: TagChange) => unknown)[];
 	/** ctx.bills.onChange listeners: told of every bill made, changed, paid or voided, by anyone. */
 	billListeners: ((change: BillChange) => unknown)[];
+	/** ctx.projects.onChange listeners: told of every project added or changed, by anyone. */
+	projectListeners: ((change: ProjectChange) => unknown)[];
 	/** ctx.search.provide functions. */
 	searchProviders: SearchProvider[];
 	/** ctx.settings.onChange listeners. */
@@ -465,6 +468,28 @@ function makeContext(app: App, m: LoadedModule) {
 				postEntityPayment(app, Number(entityId), { ...p, amount_cents: toCents(p?.amount_cents, "amount_cents") }, actorOf(user)),
 		},
 		/**
+		 * Projects (Ledger 0.46.0): one list shared by Ledger (its Projects page)
+		 * and every module, like customers and vendors. Keep only the project's
+		 * id in your tables. Projects are closed, never deleted.
+		 */
+		projects: {
+			/** { entity_id?, status?: "active" (default) | "closed" | "all", q? } → [project], by customer and name. entity_id 0: those with no customer. */
+			list: (f: ProjectFilter = {}) => listProjects(app, { ...f, entity_id: f?.entity_id === undefined || f?.entity_id === null ? null : Number(f.entity_id) }),
+			get: (projectId: number) => getProject(app, Number(projectId)),
+			/** The project with that name (any capitals) for that customer (null: none), or null. */
+			find: (name: string, entityId: number | null = null) => findProject(app, name, entityId === null || entityId === undefined ? null : Number(entityId)),
+			/** { name, entity_id?, code?, notes?, status? } → the project. 409 when the customer already has one of that name. */
+			create: (p: ProjectInput) => createProject(app, p, id),
+			update: (projectId: number, p: ProjectInput) => updateProject(app, Number(projectId), p, id),
+			/** The project with that name for that customer, added (or opened again) if needed. */
+			ensure: (name: string, entityId: number | null = null, details?: ProjectInput) => ensureProject(app, name, entityId === null || entityId === undefined ? null : Number(entityId), details ?? {}, id),
+			/** fn({ project_id, action: "created" | "updated", module_id }) after every change, by any module or a person. */
+			onChange(fn: (change: ProjectChange) => unknown) {
+				if (typeof fn !== "function") throw new Error("projects.onChange: expected a function");
+				m.projectListeners.push(fn);
+			},
+		},
+		/**
 		 * Bills (Ledger 0.39.0): vendors' invoices kept by Ledger, shown on its
 		 * Bills page. A bill is one entry (its lines debited, the vendor's own
 		 * account credited) and is paid by entries linked to it as payments, in
@@ -698,6 +723,7 @@ export class ModuleHost {
 			rootChecks: [],
 			tagListeners: [],
 			billListeners: [],
+			projectListeners: [],
 			importer: null,
 		};
 		this.modules.set(m.manifest.id, m);

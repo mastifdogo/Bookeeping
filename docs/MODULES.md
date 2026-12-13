@@ -917,6 +917,20 @@ vendor's statement of account, against the vendor's own account
 bills and payments with the matching ones ticked, and what isn't ticked
 stays in the vendor's account when the reconciliation is finished.
 
+
+## Projects (`ctx.projects`)
+
+Ledger 0.46.0 and later. Projects are one list per organization, shared by
+Ledger (its Projects page) and every module, like customers and vendors: a
+project is for one customer or none, and is closed, never deleted. Keep only
+the project's `id` in your tables:
+
+```js
+const p = await ctx.projects.ensure("Website", customer.id); // found (opened again if closed) or created
+const open = await ctx.projects.list({ entity_id: customer.id }); // active ones; status: "all" for every one
+ctx.projects.onChange(({ project_id, action, module_id }) => { /* a name, customer or status changed */ });
+```
+
 ## Files the module kept (`ctx.storage`)
 
 From Ledger 0.13.2 to 0.26 a module could keep files that weren't PDFs in a

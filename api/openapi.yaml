@@ -86,6 +86,7 @@ tags:
   - name: Reports
   - name: Reconciliation
   - name: Bills
+  - name: Projects
   - name: Files
   - name: Modules
   - name: Users
@@ -2644,6 +2645,74 @@ paths:
         '404': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }
 
+  /projects:
+    get:
+      tags: [Projects]
+      operationId: listProjects
+      summary: Projects (one list shared with modules), by customer and name
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [active, closed, all], default: active } }
+        - { name: entity_id, in: query, schema: { type: integer, minimum: 0 }, description: Only this customer's projects; 0 for those with no customer }
+        - { name: q, in: query, schema: { type: string }, description: Part of the name or code }
+      responses:
+        '200':
+          description: Projects
+          content:
+            application/json:
+              schema: { type: object, required: [data], properties: { data: { type: array, items: { $ref: '#/components/schemas/Project' } } } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      tags: [Projects]
+      operationId: createProject
+      summary: Add a project
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectInput' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Project' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+
+  /projects/{projectId}:
+    parameters:
+      - { name: projectId, in: path, required: true, schema: { type: integer } }
+    get:
+      tags: [Projects]
+      operationId: getProject
+      summary: One project
+      responses:
+        '200':
+          description: The project
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Project' }
+        default: { $ref: '#/components/responses/Error' }
+    patch:
+      tags: [Projects]
+      operationId: updateProject
+      summary: Change a project (projects are closed, never deleted)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectInput' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Project' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+
   /entities:
     get:
       tags: [Entities]
@@ -4155,6 +4224,34 @@ components:
         debit_cents: { $ref: '#/components/schemas/Cents' }
         credit_cents: { $ref: '#/components/schemas/Cents' }
         memo: { type: string, maxLength: 500, default: '' }
+    Project:
+      type: object
+      description: A piece of work, usually for one customer; one list shared by Ledger and its modules.
+      required: [id, name, entity_id, customer, code, notes, status, module_id, created_at, updated_at]
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        entity_id: { type: integer, nullable: true, description: The customer it is for; null for internal work }
+        customer:
+          type: object
+          nullable: true
+          required: [id, name]
+          properties: { id: { type: integer }, name: { type: string } }
+        code: { type: string, description: A short code people know it by (a job number) }
+        notes: { type: string }
+        status: { type: string, enum: [active, closed] }
+        module_id: { type: string, description: The module that added it; empty when a person did }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    ProjectInput:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        entity_id: { type: integer, nullable: true }
+        code: { type: string, maxLength: 50 }
+        notes: { type: string, maxLength: 5000 }
+        status: { type: string, enum: [active, closed] }
     Entity:
       type: object
       description: A person or business the books deal with; a customer, a vendor, or both.

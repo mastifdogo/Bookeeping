@@ -1703,6 +1703,44 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Projects (one list shared with modules), by customer and name */
+        get: operations["listProjects"];
+        put?: never;
+        /** Add a project */
+        post: operations["createProject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/projects/{projectId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: number;
+            };
+            cookie?: never;
+        };
+        /** One project */
+        get: operations["getProject"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Change a project (projects are closed, never deleted) */
+        patch: operations["updateProject"];
+        trace?: never;
+    };
     "/entities": {
         parameters: {
             query?: never;
@@ -2866,6 +2904,36 @@ export interface components {
             credit_cents: components["schemas"]["Cents"];
             /** @default  */
             memo: string;
+        };
+        /** @description A piece of work, usually for one customer; one list shared by Ledger and its modules. */
+        Project: {
+            id: number;
+            name: string;
+            /** @description The customer it is for; null for internal work */
+            entity_id: number | null;
+            customer: {
+                id: number;
+                name: string;
+            } | null;
+            /** @description A short code people know it by (a job number) */
+            code: string;
+            notes: string;
+            /** @enum {string} */
+            status: "active" | "closed";
+            /** @description The module that added it; empty when a person did */
+            module_id: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
+        };
+        ProjectInput: {
+            name?: string;
+            entity_id?: number | null;
+            code?: string;
+            notes?: string;
+            /** @enum {string} */
+            status?: "active" | "closed";
         };
         /** @description A person or business the books deal with; a customer, a vendor, or both. */
         Entity: {
@@ -7419,6 +7487,114 @@ export interface operations {
                 };
             };
             404: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listProjects: {
+        parameters: {
+            query?: {
+                status?: "active" | "closed" | "all";
+                /** @description Only this customer's projects; 0 for those with no customer */
+                entity_id?: number;
+                /** @description Part of the name or code */
+                q?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Projects */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        data: components["schemas"]["Project"][];
+                    };
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    createProject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectInput"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            409: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getProject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The project */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    updateProject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                projectId: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProjectInput"];
+            };
+        };
+        responses: {
+            /** @description Updated */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Project"];
+                };
+            };
+            409: components["responses"]["Error"];
+            422: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
     };
