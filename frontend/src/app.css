@@ -23,8 +23,11 @@
 	color-scheme: light;
 }
 
+/* Dark: System (no data-theme on <html>: follows the device), Light
+   (data-theme="light") or Dark (data-theme="dark"), chosen in /theme.js.
+   The two blocks hold the same values: change both. */
 @media (prefers-color-scheme: dark) {
-	:root {
+	:root:not([data-theme='light']) {
 		--bg: #0f1216;
 		--surface: #171b21;
 		--text: #e3e7ec;
@@ -41,6 +44,23 @@
 		--row-hover: #1d232b;
 		color-scheme: dark;
 	}
+}
+:root[data-theme='dark'] {
+	--bg: #0f1216;
+	--surface: #171b21;
+	--text: #e3e7ec;
+	--muted: #97a1ad;
+	--border: #2c333c;
+	--accent: #4c8dff;
+	--accent-text: #0b0e12;
+	--ok: #4ac26b;
+	--ok-bg: #13291b;
+	--warn: #d4a72c;
+	--warn-bg: #2b2311;
+	--danger: #ff7b72;
+	--danger-bg: #3a1618;
+	--row-hover: #1d232b;
+	color-scheme: dark;
 }
 
 * {
@@ -366,24 +386,42 @@ html.root .tabs a {
 html.root .tabs a[aria-current='page'] {
 	border-bottom-color: #1f0303;
 }
+/* The same two ways as above: change both. */
 @media (prefers-color-scheme: dark) {
-	html.root {
+	html.root:not([data-theme='light']) {
 		--bg: #7f1d1d;
 		--row-hover: #3b1616;
 	}
-	html.root th {
+	html.root:not([data-theme='light']) th {
 		background: #2a1212;
 	}
-	html.root main :is(p, span, h1, h2, label, .tabs a).muted,
-	html.root main > :is(p, .toolbar, .tabs) :is(.muted, a:not(.button)),
-	html.root main > p.muted,
-	html.root main > p a,
-	html.root .tabs a {
+	html.root:not([data-theme='light']) main :is(p, span, h1, h2, label, .tabs a).muted,
+	html.root:not([data-theme='light']) main > :is(p, .toolbar, .tabs) :is(.muted, a:not(.button)),
+	html.root:not([data-theme='light']) main > p.muted,
+	html.root:not([data-theme='light']) main > p a,
+	html.root:not([data-theme='light']) .tabs a {
 		color: #fde8e8;
 	}
-	html.root .tabs a[aria-current='page'] {
+	html.root:not([data-theme='light']) .tabs a[aria-current='page'] {
 		border-bottom-color: #fde8e8;
 	}
+}
+html.root[data-theme='dark'] {
+	--bg: #7f1d1d;
+	--row-hover: #3b1616;
+}
+html.root[data-theme='dark'] th {
+	background: #2a1212;
+}
+html.root[data-theme='dark'] main :is(p, span, h1, h2, label, .tabs a).muted,
+html.root[data-theme='dark'] main > :is(p, .toolbar, .tabs) :is(.muted, a:not(.button)),
+html.root[data-theme='dark'] main > p.muted,
+html.root[data-theme='dark'] main > p a,
+html.root[data-theme='dark'] .tabs a {
+	color: #fde8e8;
+}
+html.root[data-theme='dark'] .tabs a[aria-current='page'] {
+	border-bottom-color: #fde8e8;
 }
 
 /* A background picture (Settings → UI). Root mode's red wins over it. The

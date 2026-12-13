@@ -6,8 +6,8 @@
 #   - a fresh PostgreSQL cluster
 #   - the ledger_owner/ledger_app roles, with a random app password written to
 #     /etc/ledger/ledger.env
-#   - an `admin` login with the password 1234, which must be replaced at the
-#     first login
+#   - an `admin` login with a generated password, written to the root-only
+#     /root/ledger-admin-password and replaced at the first sign-in
 # and then asks the updater to install the latest Ledger release, so a
 # template built for an older release still starts on the current version.
 # Safe to re-run: it stops at once if /var/lib/ledger/provisioned exists.
@@ -16,7 +16,6 @@ set -eu
 STATE=/var/lib/ledger/provisioned
 ADMIN_USER="${LEDGER_ADMIN_USER:-admin}"
 PW_FILE=/root/ledger-admin-password
-FIRST_PASSWORD=1234
 CSV_DIR=/app/csv_data
 
 log() { echo "ledger-firstboot: $*"; }
@@ -56,9 +55,12 @@ if ledger-user list | awk 'NR > 1 { print $1 }' | grep -qx "$ADMIN_USER"; then
 	log "user $ADMIN_USER already exists"
 else
 	log "creating login user $ADMIN_USER"
-	# The first password is 1234; Ledger makes them choose their own at the
-	# first login, before anything else can be done.
-	(umask 077 && printf '%s\n' "$FIRST_PASSWORD" >"$PW_FILE")
+	# A password of its own for every container, in a root-only file. Ledger
+	# makes the admin choose their own at the first sign-in, before anything
+	# else can be done. Never a known password: until it is changed, anyone
+	# who can reach the container could use it.
+	first=$(head -c 12 /dev/urandom | base64 | tr -d '/+=' | cut -c1-14)
+	(umask 077 && printf '%s\n' "$first" >"$PW_FILE")
 	ledger-user add "$ADMIN_USER" --password-stdin --must-change <"$PW_FILE"
 fi
 
@@ -67,13 +69,24 @@ if ! runuser -u ledger -- sh -c "mkdir -p -m 0750 $CSV_DIR/backups && touch $CSV
 	log "         exports, uploads and backups will fail until it is (see docs/DEPLOYMENT.md, step 3)."
 fi
 
+# Above the console's login prompt, so nobody has to log in to find the web
+# page. agetty replaces \4 with the container's IPv4 address each time it
+# draws the prompt.
+cat >/etc/issue <<'ISSUE'
+Debian GNU/Linux \n \l
+
+  Ledger: open http://\4:8080/ in a web browser
+
+ISSUE
+
 cat >/etc/motd <<MOTD
 
   Ledger double-entry accounting
   ------------------------------
   Web UI:     http://<this container's IP>:8080/   (hostname -I)
-  Login:      $ADMIN_USER / $FIRST_PASSWORD the first time; you then choose your own
-              password or 4-digit passcode
+  Login:      $ADMIN_USER / the password in $PW_FILE the first time;
+              you then choose your own password or 4-digit passcode
+  Forgotten:  ledger-user passwd $ADMIN_USER
   Users:      ledger-user add|passwd|disable|enable|list
   Logs:       journalctl -u ledger -f
   CSV files:  $CSV_DIR   (bind-mount your TrueNAS share here)
@@ -94,4 +107,4 @@ fi
 
 mkdir -p "$(dirname "$STATE")"
 date -u +%Y-%m-%dT%H:%M:%SZ >"$STATE"
-log "done: log in as '$ADMIN_USER' with the password $FIRST_PASSWORD; a new one is chosen at the first login"
+log "done: sign in as '$ADMIN_USER' with the password in $PW_FILE; a new one is chosen at the first sign-in"

@@ -1,0 +1,119 @@
+# Tests Ledger and builds and checks its Proxmox LXC template on every push,
+# publishing nothing. Release only a commit this passed for: a release must
+# not be the first time the template is built (a tag can't be re-run into a
+# fix; the fix needs a new tag).
+name: CI
+
+on:
+  push:
+    # Not the branches that only ask for a release (release.yml tests those).
+    branches: ['**', '!release/**', '!release-template/**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            backend/package-lock.json
+
+      - name: PostgreSQL 18 client tools
+        # The tests dump and restore PostgreSQL 18 databases (the runner has 16).
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          sudo sh deploy/pgdg.sh
+          sudo apt-get update -q -o Dir::Etc::sourcelist="sources.list.d/pgdg.list" -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0"
+          sudo apt-get install -y -q postgresql-client-18
+          echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
+
+      - name: Build
+        run: make build
+
+      - name: Unit tests and type checks
+        run: make test
+
+      - name: Integration tests (PostgreSQL)
+        run: make test-integration TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable"
+
+  template:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SUITE: trixie
+      VERSION: v0.0.0-ci
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            backend/package-lock.json
+
+      - name: Install image build tools
+        # The same step as in release.yml: mmdebstrap and the target suite's
+        # keyring from Debian's servers, checksummed.
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          get() { curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 --max-time 300 "$1" -o "$2"; }
+          get https://deb.debian.org/debian/dists/bookworm/main/binary-all/Packages.xz "$work/Packages.xz"
+          get "https://deb.debian.org/debian/dists/$SUITE/main/binary-all/Packages.xz" "$work/Packages-suite.xz"
+          for pkg in debian-archive-keyring mmdebstrap; do
+            list="$work/Packages.xz"; [ "$pkg" = debian-archive-keyring ] && list="$work/Packages-suite.xz"
+            read -r file sum < <(xz -dc "$list" | awk -v p="$pkg" '
+              $1 == "Package:" { hit = ($2 == p) }
+              hit && $1 == "Filename:" { f = $2 }
+              hit && $1 == "SHA256:" { s = $2 }
+              hit && f && s { print f, s; exit }') || true
+            [ -n "$file" ] || { echo "::error::$pkg not found on deb.debian.org"; exit 1; }
+            get "https://deb.debian.org/debian/$file" "$work/$pkg.deb"
+            echo "$sum  $work/$pkg.deb" | sha256sum -c -
+          done
+          sudo dpkg -i --force-depends "$work/debian-archive-keyring.deb" "$work/mmdebstrap.deb"
+          command -v zstd >/dev/null
+          mmdebstrap --version
+
+      - name: Build the release tarball
+        run: make release VERSION="$VERSION" SERVER_VERSION="$VERSION"
+
+      - name: Build the LXC template
+        run: |
+          sudo deploy/lxc-template/build-lxc-template.sh \
+            --suite "$SUITE" --version "$VERSION" \
+            --release "dist/ledger-$VERSION-linux-amd64.tar.gz"
+          sudo chown -R "$(id -u):$(id -g)" dist
+
+      - name: Check the template
+        run: |
+          pip install --quiet zstandard
+          python3 deploy/lxc-template/check-template.py dist/debian-*-ledger_"$VERSION"_amd64.tar.zst \
+            --require usr/local/bin/ledger --require usr/local/sbin/ledger-firstboot

@@ -1,10 +1,14 @@
 # Builds Ledger and the Proxmox LXC templates and publishes them as a
 # GitHub Release.
 #
-# Trigger it by pushing a version tag:
-#   git tag v0.4.0 && git push origin v0.4.0
-# or from the Actions tab: Release → Run workflow → enter a tag such as v0.4.0
-# (the tag is created on the selected branch's latest commit).
+# Run it from the Actions tab (Release → Run workflow → a tag such as v0.4.0;
+# the tag is created on the selected branch's latest commit), through the API
+#   gh api -X POST repos/OWNER/REPO/actions/workflows/release.yml/dispatches \
+#     -f ref=main -f 'inputs[tag]=v0.4.0'
+# by pushing a tag (git tag v0.4.0 && git push origin v0.4.0), or by pushing a
+# release branch where neither of those is possible (a Claude cloud session):
+#   git push origin origin/main:refs/heads/release/v0.4.0
+#   git push origin origin/main:refs/heads/release-template/v0.4.0   # and rebuild the template
 #
 # Release assets:
 #   ledger-<tag>-linux-amd64.tar.gz           server + Node.js runtime + SQL + deploy scripts
@@ -32,6 +36,10 @@ name: Release
 on:
   push:
     tags: ['v*']
+    # A release asked for by pushing a branch: release/v1.2.3, or
+    # release-template/v1.2.3 to rebuild the LXC template as well. The branch
+    # must point at a commit that is on main; the workflow deletes it when done.
+    branches: ['release/v*', 'release-template/v*']
   workflow_dispatch:
     inputs:
       tag:
@@ -62,7 +70,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      VERSION: ${{ inputs.tag || github.ref_name }}
       # The template is built on Debian 13 unless told otherwise.
       SUITE: ${{ inputs.suite || 'trixie' }}
       TEMPLATE_TAG: lxc-template
@@ -78,6 +85,30 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Work out the tag
+        # From the form, the pushed tag, or the name of a pushed release branch.
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF" in
+            refs/heads/release/*) version=${GITHUB_REF#refs/heads/release/} ;;
+            refs/heads/release-template/*) version=${GITHUB_REF#refs/heads/release-template/} ;;
+            *) version=${INPUT_TAG:-$GITHUB_REF_NAME} ;;
+          esac
+          echo "Releasing $version from $GITHUB_REF at $GITHUB_SHA"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          if [[ "$GITHUB_REF" == refs/heads/release* ]]; then
+            # Only what is already on main is released this way.
+            default=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)
+            where=$(gh api "repos/$GITHUB_REPOSITORY/compare/$default...$GITHUB_SHA" --jq .status)
+            if [ "$where" != identical ] && [ "$where" != behind ]; then
+              echo "::error::$GITHUB_REF_NAME points at a commit that is not on $default ($where). Push the work to $default first."
+              exit 1
+            fi
+          fi
+
       - name: Check the tag
         run: |
           if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
@@ -90,7 +121,7 @@ jobs:
         # Rebuilt when asked, or when this release raises the middle (or first)
         # number over the newest earlier release. Pre-releases only when asked.
         env:
-          ASKED: ${{ inputs.template && 'true' || 'false' }}
+          ASKED: ${{ (inputs.template || startsWith(github.ref, 'refs/heads/release-template/')) && 'true' || 'false' }}
         run: |
           set -euo pipefail
           build=$ASKED
@@ -215,6 +246,11 @@ jobs:
             --suite "$SUITE" --version "$VERSION" --out dist/template \
             --release "dist/ledger-$VERSION-linux-amd64.tar.gz"
           sudo chown -R "$(id -u):$(id -g)" dist
+          # Catches an image nobody could log in to, or one with shared
+          # secrets, before it is published.
+          pip install --quiet zstandard
+          python3 deploy/lxc-template/check-template.py dist/template/*_"$VERSION"_amd64.tar.zst \
+            --require usr/local/bin/ledger --require usr/local/sbin/ledger-firstboot
           # The same file name every time, so its download URL never changes.
           cd dist/template
           built=$(ls ./*-ledger_"$VERSION"_amd64.tar.zst)
@@ -302,8 +338,9 @@ jobs:
 
           Then create an unprivileged container from it (enable **nesting**), bind-mount your
           CSV directory (\`pct set <ctid> -mp0 /mnt/pve/truenas/ledger,mp=/app/csv_data\`),
-          start it, and log in as \`admin\` with the password \`1234\`; Ledger then asks
-          you to choose your own password or 4-digit passcode.
+          start it, and sign in as \`admin\` with the password in \`/root/ledger-admin-password\`
+          (\`pct exec <ctid> -- cat /root/ledger-admin-password\`); Ledger then asks you to
+          choose your own password or 4-digit passcode.
           Full guide: [docs/DEPLOYMENT.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/main/docs/DEPLOYMENT.md#alternative-a-ready-made-lxc-template).
           EOF
           assets=(dist/template/"$TEMPLATE_FILE" dist/template/SHA256SUMS)
@@ -314,3 +351,11 @@ jobs:
             gh release create "$TEMPLATE_TAG" "${assets[@]}" --latest=false \
               --title "Ledger LXC template" --notes-file template-notes.md --target "$GITHUB_SHA"
           fi
+
+      - name: Delete the release branch
+        # Whether it worked or not: pushing the same branch again then starts
+        # a new run (a re-run replaces the assets).
+        if: always() && startsWith(github.ref, 'refs/heads/release')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME" || true

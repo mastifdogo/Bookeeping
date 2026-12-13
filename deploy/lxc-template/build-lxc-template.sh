@@ -3,7 +3,7 @@
 # pre-installed. Upload it to a Proxmox storage under "CT Templates" and create
 # containers from it in the GUI or with `pct create`.
 #
-# Run as root on Debian/Ubuntu (the Proxmox host works too) with mmdebstrap:
+# Run as root on Debian or Ubuntu (the Proxmox host works too) with mmdebstrap:
 #   apt install mmdebstrap zstd
 #   make build                                  # or use a release tarball
 #   sudo deploy/lxc-template/build-lxc-template.sh
@@ -26,9 +26,9 @@ usage() {
 Usage: $0 [options]
 
   --release FILE   Ledger release tarball (default: this checkout's out/ from 'make build runtime', db/ and deploy/)
-  --suite NAME     trixie (Debian 13, default), bookworm (Debian 12), noble (Ubuntu 24.04), jammy (Ubuntu 22.04)
+  --suite NAME     trixie (Debian 13, default) or bookworm (Debian 12)
   --arch ARCH      amd64 (default) or arm64; must match the release binary
-  --mirror URL     package mirror (default: deb.debian.org / archive.ubuntu.com)
+  --mirror URL     Debian mirror (default: deb.debian.org)
   --version V      version string in the file name (default: from the release or git)
   --out DIR        output directory (default: <repo>/dist)
   -h, --help       show this help
@@ -59,12 +59,11 @@ done
 command -v mmdebstrap >/dev/null || die "mmdebstrap not found: apt install mmdebstrap zstd"
 command -v zstd >/dev/null || die "zstd not found: apt install zstd"
 
+# Releases are Debian only: each other distribution is one more thing to test.
 case "$SUITE" in
-bookworm) DISTRO=debian; OS_VERSION=12 ;;
-trixie) DISTRO=debian; OS_VERSION=13 ;;
-noble) DISTRO=ubuntu; OS_VERSION=24.04 ;;
-jammy) DISTRO=ubuntu; OS_VERSION=22.04 ;;
-*) die "unsupported --suite $SUITE" ;;
+bookworm) OS_VERSION=12 ;;
+trixie) OS_VERSION=13 ;;
+*) die "unsupported --suite $SUITE (trixie or bookworm)" ;;
 esac
 case "$ARCH" in amd64 | arm64) ;; *) die "unsupported --arch $ARCH" ;; esac
 
@@ -102,50 +101,47 @@ for f in ledger-firstboot.sh ledger-firstboot.service ledger-after-firstboot.con
 done
 
 # --- Packages and sources --------------------------------------------------------
-# login: the program behind the console's login prompt. Debian 12 always
-# installed it; from Debian 13 it has to be asked for, and without it the
-# container's console returns to "login:" without asking for a password.
+# --variant=apt installs almost nothing, so everything is listed, including
+# what a person notices only when it is missing:
+#   login: the program behind the console's login prompt. Debian 12 always
+#   installed it; from Debian 13 it has to be asked for, and without it the
+#   console returns to "login:" without asking for a password.
+#   ifupdown, isc-dhcp-client: Proxmox configures Debian guests through
+#   /etc/network/interfaces.
 packages=(
-	systemd-sysv dbus login iproute2 iputils-ping openssh-server ca-certificates
-	curl less nano procps tzdata smbclient
+	systemd-sysv dbus login iproute2 iputils-ping ifupdown isc-dhcp-client openssh-server
+	ca-certificates curl less nano procps tzdata smbclient debian-archive-keyring
 )
 # PostgreSQL 18, from the PostgreSQL project's repository (installed inside
-# the image below): every distribution's own is older (Debian 13 has 17,
-# Debian 12 has 15).
+# the image below): Debian's own is older (13 has 17, 12 has 15).
 PG_VERSION=18
-PG_FROM_PGDG=1
-# Sources name the distribution's keyring explicitly (signed-by), so the
-# build works on any host: apt on an Ubuntu build machine does not trust
-# Debian's archive keys by default, and vice versa. The keyring package is
-# also installed in the image so the same path resolves inside containers.
-if [ "$DISTRO" = debian ]; then
-	MIRROR=${MIRROR:-http://deb.debian.org/debian}
-	keyring=/usr/share/keyrings/debian-archive-keyring.gpg
-	keyring_pkg=debian-archive-keyring
-	# Proxmox configures Debian guests through /etc/network/interfaces.
-	packages+=(ifupdown isc-dhcp-client "$keyring_pkg")
-	sources=(
-		"deb [signed-by=$keyring] $MIRROR $SUITE main"
-		"deb [signed-by=$keyring] $MIRROR $SUITE-updates main"
-		"deb [signed-by=$keyring] http://security.debian.org/debian-security $SUITE-security main"
-	)
-else
-	if [ "$ARCH" = arm64 ]; then MIRROR=${MIRROR:-http://ports.ubuntu.com/ubuntu-ports}; else MIRROR=${MIRROR:-http://archive.ubuntu.com/ubuntu}; fi
-	keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
-	keyring_pkg=ubuntu-keyring
-	# Proxmox configures Ubuntu guests through systemd-networkd (part of systemd)
-	# and writes /etc/resolv.conf itself, so systemd-resolved is left out.
-	packages+=("$keyring_pkg")
-	sources=(
-		"deb [signed-by=$keyring] $MIRROR $SUITE main universe"
-		"deb [signed-by=$keyring] $MIRROR $SUITE-updates main universe"
-		"deb [signed-by=$keyring] $MIRROR $SUITE-security main universe"
-	)
-fi
-[ -s "$keyring" ] || die "$keyring not found (or empty) on this machine: apt install $keyring_pkg"
+# Units enabled in the image, and checked to be.
+UNITS=(ledger-firstboot.service ledger.service ledger-backup.timer ledger-update.timer ledger-update.path)
+# Files that must exist in the finished image; the build fails if one is missing.
+REQUIRE=(
+	usr/bin/login sbin/init usr/local/bin/ledger usr/local/lib/ledger/node usr/local/sbin/ledger-user
+	usr/local/sbin/ledger-firstboot usr/local/share/ledger/setup-db.sh "usr/lib/postgresql/$PG_VERSION/bin/postgres"
+	etc/ssl/certs/ca-certificates.crt
+)
+# Run inside the finished image as the ledger user: the bundled Node.js loads
+# Ledger's program and answers with the update command's usage text. Catches
+# a missing shared library or a broken bundle that no file check does.
+SMOKE_TEST="/usr/local/bin/ledger update 2>&1 | grep -q 'usage:'"
+# Sources name Debian's keyring explicitly (signed-by), so the build works on
+# any host: apt on an Ubuntu build machine does not trust Debian's archive
+# keys by default, and an old keyring doesn't know a new release's. The
+# keyring package is also in the image so the same path resolves inside.
+MIRROR=${MIRROR:-http://deb.debian.org/debian}
+keyring=/usr/share/keyrings/debian-archive-keyring.gpg
+sources=(
+	"deb [signed-by=$keyring] $MIRROR $SUITE main"
+	"deb [signed-by=$keyring] $MIRROR $SUITE-updates main"
+	"deb [signed-by=$keyring] http://security.debian.org/debian-security $SUITE-security main"
+)
+[ -s "$keyring" ] || die "$keyring not found (or empty) on this machine: apt install debian-archive-keyring (from the release being built)"
 pkg_list=$(IFS=,; echo "${packages[*]}")
 
-name="$DISTRO-$OS_VERSION-ledger_${VERSION}_$ARCH.tar.zst"
+name="debian-$OS_VERSION-ledger_${VERSION}_$ARCH.tar.zst"
 mkdir -p "$OUT_DIR"
 output="$OUT_DIR/$name"
 
@@ -154,22 +150,24 @@ cat >"$work/customize.sh" <<CUSTOMIZE
 #!/bin/sh
 set -eu
 root=\$1
-in_root() { chroot "\$root" "\$@"; }
+in_root() { chroot "\$root" env DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 "\$@"; }
+# Checked from inside the image: a symlink with an absolute target would
+# otherwise be followed on this machine and look missing.
+need() { in_root test -e "/\$1" || { echo "the image is missing /\$1" >&2; exit 1; }; }
 
 mkdir -p "\$root/opt/ledger-release"
 cp -R "$stage/." "\$root/opt/ledger-release/"
 
-if [ "$PG_FROM_PGDG" = 1 ]; then
-	# The image needs name resolution for this step only.
-	made_resolv=0
-	if [ ! -s "\$root/etc/resolv.conf" ]; then cp /etc/resolv.conf "\$root/etc/resolv.conf"; made_resolv=1; fi
-	in_root sh /opt/ledger-release/deploy/pgdg.sh
-	in_root env DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 apt-get update -q >/dev/null
-	in_root env DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 apt-get install -y -q postgresql-$PG_VERSION >/dev/null
-	in_root apt-get clean
-	[ "\$made_resolv" = 1 ] && rm -f "\$root/etc/resolv.conf"
-	[ -x "\$root/usr/lib/postgresql/$PG_VERSION/bin/postgres" ] || { echo "PostgreSQL $PG_VERSION did not install in the image" >&2; exit 1; }
-fi
+# PostgreSQL from apt.postgresql.org. The image needs name resolution for
+# this step only.
+made_resolv=0
+if [ ! -s "\$root/etc/resolv.conf" ]; then cp /etc/resolv.conf "\$root/etc/resolv.conf"; made_resolv=1; fi
+in_root sh /opt/ledger-release/deploy/pgdg.sh
+in_root apt-get update -q >/dev/null
+in_root apt-get install -y -q postgresql-$PG_VERSION >/dev/null
+in_root apt-get clean
+if [ "\$made_resolv" = 1 ]; then rm -f "\$root/etc/resolv.conf"; fi
+need "usr/lib/postgresql/$PG_VERSION/bin/postgres"
 
 # Ledger, installed by its own installer inside the image.
 mkdir -p "\$root/app/csv_data"
@@ -177,24 +175,19 @@ in_root env LEDGER_UID=990 CSV_DIR=/app/csv_data sh /opt/ledger-release/deploy/i
 in_root chown ledger:ledger /app/csv_data
 chmod 0750 "\$root/app/csv_data"
 rm -rf "\$root/opt/ledger-release"
-[ -x "\$root/usr/bin/login" ] || [ -x "\$root/bin/login" ] || { echo "the image has no login program: nobody could log in on its console" >&2; exit 1; }
 
-# First-boot provisioning.
+# First-boot provisioning, and Ledger waits for it.
 install -m 0755 "$work/ledger-firstboot.sh" "\$root/usr/local/sbin/ledger-firstboot"
 install -m 0644 "$work/ledger-firstboot.service" "\$root/etc/systemd/system/ledger-firstboot.service"
 install -d "\$root/etc/systemd/system/ledger.service.d"
 install -m 0644 "$work/ledger-after-firstboot.conf" "\$root/etc/systemd/system/ledger.service.d/firstboot.conf"
-in_root systemctl enable ledger-firstboot.service ledger.service ledger-backup.timer ledger-update.timer ledger-update.path >/dev/null 2>&1
-if [ "$DISTRO" = ubuntu ]; then
-	in_root systemctl enable systemd-networkd.service >/dev/null 2>&1 || true
-fi
+in_root systemctl enable ${UNITS[*]} >/dev/null 2>&1
 
 # PostgreSQL: drop the cluster created at package install, so every container
 # gets its own on first boot.
 for c in "\$root"/etc/postgresql/*/main; do
 	[ -d "\$c" ] || continue
-	v=\$(basename "\$(dirname "\$c")")
-	in_root pg_dropcluster "\$v" main
+	in_root pg_dropcluster "\$(basename "\$(dirname "\$c")")" main
 done
 
 cat >"\$root/etc/motd" <<'MOTD'
@@ -204,18 +197,25 @@ cat >"\$root/etc/motd" <<'MOTD'
 
 MOTD
 
+# What a person finds missing only on their own server: check it now.
+for f in ${REQUIRE[*]}; do need "\$f"; done
+for u in ${UNITS[*]}; do
+	in_root systemctl is-enabled "\$u" >/dev/null || { echo "\$u is not enabled in the image" >&2; exit 1; }
+done
+# And that it runs: the same binary, user and libraries the container will have.
+in_root runuser -u ledger -- sh -c "cd /tmp && $SMOKE_TEST" || { echo "the smoke test failed inside the image" >&2; exit 1; }
+
 # Remove anything that must be unique per container, and caches.
 rm -f "\$root"/etc/ssh/ssh_host_*
 : >"\$root/etc/machine-id"
-rm -f "\$root/var/lib/dbus/machine-id"
-rm -f "\$root/etc/hostname"
+rm -f "\$root/var/lib/dbus/machine-id" "\$root/etc/hostname"
 rm -rf "\$root"/var/lib/apt/lists/* "\$root"/var/cache/apt/*.bin "\$root"/var/cache/apt/archives/*.deb
 find "\$root/var/log" -type f -exec truncate -s 0 {} +
 rm -rf "\$root"/tmp/* "\$root"/var/tmp/* "\$root/root/.bash_history"
 CUSTOMIZE
 chmod +x "$work/customize.sh"
 
-log "building $name (Ledger $VERSION on $DISTRO $OS_VERSION, $ARCH)"
+log "building $name (Ledger $VERSION on Debian $OS_VERSION, $ARCH)"
 mmdebstrap \
 	--variant=apt \
 	--architectures="$ARCH" \
@@ -243,6 +243,9 @@ Next steps:
        pct set <ctid> -mp0 /mnt/pve/truenas/ledger,mp=/app/csv_data
        chown 100990:100990 /mnt/pve/truenas/ledger
   4. Start it. On first boot it creates the database and an 'admin' user
-     with the password 1234; at the first login you choose your own.
-  5. Browse to http://<container-ip>:8080/
+     with a generated password; read it on the host with
+       pct exec <ctid> -- cat /root/ledger-admin-password
+     At the first sign-in you choose your own.
+  5. Browse to http://<container-ip>:8080/ (the console shows the address).
+  Check the image: python3 deploy/lxc-template/check-template.py $output --require usr/local/bin/ledger
 EOF

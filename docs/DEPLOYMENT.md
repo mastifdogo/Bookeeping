@@ -101,7 +101,7 @@ packages, PostgreSQL's major version or the Debian release). Skip to "Using it" 
 ```sh
 apt install mmdebstrap zstd             # on any Debian/Ubuntu machine, or the Proxmox host
 make lxc-template                       # dist/debian-13-ledger_<version>_amd64.tar.zst
-make lxc-template SUITE=noble           # Ubuntu 24.04 instead; also bookworm, jammy; ARCH=arm64
+make lxc-template SUITE=bookworm        # Debian 12 instead; ARCH=arm64 for ARM
 # from an existing release, without the source tree:
 deploy/lxc-template/build-lxc-template.sh --release ledger-<version>-linux-amd64.tar.gz
 ```
@@ -115,7 +115,8 @@ which:
 - creates its own PostgreSQL cluster (tuned for a small container)
 - creates the `ledger_owner` / `ledger_app` roles with a random password,
   written to `/etc/ledger/ledger.env`
-- creates an `admin` login whose first password is `1234`; at the first
+- creates an `admin` login with a generated password, written to the
+  root-only `/root/ledger-admin-password` (each container has its own); at the first
   login Ledger asks for a new password (4 or more characters, so a 4-digit
   passcode works) and nothing else can be done until one is chosen
 - checks that `/app/csv_data` is writable
@@ -137,16 +138,25 @@ Using it:
    chown 100990:100990 /mnt/pve/truenas/ledger   # or TrueNAS NFS "Mapall"; see step 3 below
    ```
 
-4. **Start** the container (`pct start <ctid>`) and log in as `admin` with
-   the password `1234`. Ledger then asks you to choose your own password or
-   4-digit passcode. Do this straight away: until you have, anyone who can
-   reach the server can log in with `1234`.
+4. **Start** the container (`pct start <ctid>`). Its console shows the web
+   address above the login prompt. Read the first password on the host:
 
-   (Or log in on the container's Console; the login message shows where
-   everything is.) First-boot progress: `pct exec <ctid> -- journalctl -u ledger-firstboot`.
+   ```sh
+   pct exec <ctid> -- cat /root/ledger-admin-password
+   ```
 
-5. Browse to `http://<container-ip>:8080/`, log in as `admin` / `1234` and
-   choose your password when asked.
+5. Browse to `http://<container-ip>:8080/`, sign in as `admin` with that
+   password, and choose your own password or 4-digit passcode when asked;
+   the generated one then stops working.
+
+   First-boot progress: `pct exec <ctid> -- journalctl -u ledger-firstboot`.
+   A forgotten password: `pct exec <ctid> -- ledger-user passwd admin`.
+   The container's `root` password (for its console and SSH) is the one typed
+   in **Create CT**, not Ledger's.
+
+To check a template you built before using it (no Proxmox host needed):
+`python3 deploy/lxc-template/check-template.py dist/<file>.tar.zst --require usr/local/bin/ledger`.
+CI builds and checks it on every push (`.github/workflows/ci.yml`).
 
 To upgrade a container created from a template, use
 `proxmox-deploy.sh --upgrade --ctid <ctid> --release <new tarball>` or

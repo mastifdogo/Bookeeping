@@ -90,8 +90,8 @@ Ledger:
   --port N               HTTP port (default: $PORT)
   --admin-user NAME      first login user (default: $ADMIN_USER)
   --admin-password-file F
-                         read the admin password from file F (default: 1234, to be
-                         replaced at the first login)
+                         read the admin password from file F (default: a generated
+                         one, shown at the end and replaced at the first sign-in)
   --release FILE         release tarball (default: the release this script is in)
 
 General:
@@ -314,8 +314,9 @@ fi
 ct_exists && die "container $CTID already exists (use --upgrade, or pick another --ctid)"
 
 if [ -z "$ADMIN_PASSWORD" ]; then
-	# The first password; Ledger makes the admin choose their own at the first login.
-	ADMIN_PASSWORD=1234
+	# A password of its own for this server, never a known one; Ledger makes the
+	# admin choose their own at the first sign-in.
+	ADMIN_PASSWORD=$(head -c 12 /dev/urandom | base64 | tr -d '/+=' | cut -c1-14)
 	generated_password=1
 fi
 

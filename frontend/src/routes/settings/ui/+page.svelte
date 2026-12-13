@@ -5,6 +5,7 @@
 	import { api, unwrap } from '#lib/api/client.ts';
 	import DashboardLayoutEditor from '#lib/components/DashboardLayoutEditor.svelte';
 	import type { PageProps } from './$types';
+	import { theme, THEME_NAMES, THEME_ORDER } from '#lib/theme.svelte.ts';
 
 	let { data }: PageProps = $props();
 
@@ -69,7 +70,19 @@
 		});
 </script>
 
-<p class="muted" style="margin-top:0">How Ledger looks for you: the dashboard's tiles and a background picture. Both are yours alone.</p>
+<p class="muted" style="margin-top:0">How Ledger looks for you: light or dark, the dashboard's tiles and a background picture. All are yours alone.</p>
+
+<h2>Theme</h2>
+<section class="card">
+	<div class="segmented" role="radiogroup" aria-label="Theme">
+		{#each THEME_ORDER as t (t)}
+			<label class:on={theme.current === t}
+				><input type="radio" name="theme" value={t} checked={theme.current === t} onchange={() => theme.set(t)} /> {THEME_NAMES[t]}</label
+			>
+		{/each}
+	</div>
+	<p class="muted small" style="margin-bottom:0">System follows your device. Remembered in this browser; the sidebar's Theme button changes it too.</p>
+</section>
 
 <DashboardLayoutEditor saved={data.layout} />
 

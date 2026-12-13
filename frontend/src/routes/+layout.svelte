@@ -6,6 +6,7 @@
 	import { api } from '#lib/api/client.ts';
 	import { formatCents } from '#lib/money.ts';
 	import { ICONS, arrangeNav, pageTitle, sectionHref } from '#lib/nav.ts';
+	import { theme, THEME_ICONS, THEME_NAMES } from '#lib/theme.svelte.ts';
 	import NavIcon from '#lib/components/NavIcon.svelte';
 	import RootConsole from '#lib/components/RootConsole.svelte';
 	import SearchPalette from '#lib/components/SearchPalette.svelte';
@@ -374,9 +375,26 @@
 					</ul>
 					<ul class="bottom">
 						<li>
-							<a href="/settings" title="Settings" aria-current={active('/settings', false) ? 'page' : undefined}>
+							<a href="/settings" title="Settings" aria-current={active('/settings', false) && !(data.user.server_admin && active('/settings/updates', false)) ? 'page' : undefined}>
 								{@render icon(ICONS.settings)}<span class="label">Settings</span>
 							</a>
+						</li>
+						{#if data.user.server_admin}
+							<li>
+								<a href="/settings/updates" title="Updates" aria-current={active('/settings/updates', false) ? 'page' : undefined}>
+									{@render icon(ICONS.updates)}<span class="label">Updates</span>
+								</a>
+							</li>
+						{/if}
+						<li>
+							<button
+								class="link theme-toggle"
+								type="button"
+								onclick={() => theme.next()}
+								title="Theme: {THEME_NAMES[theme.current]}. Click for {THEME_NAMES[theme.following]}"
+								aria-label="Theme: {THEME_NAMES[theme.current]}"
+								>{@render icon(THEME_ICONS[theme.current])}<span class="label">Theme: {THEME_NAMES[theme.current]}</span></button
+							>
 						</li>
 						<li>
 							<button class="link" onclick={logout} title="Log out ({data.user.username})"
@@ -493,7 +511,7 @@
 		display: grid;
 		grid-template-columns: 13rem minmax(0, 1fr);
 		/* One screen-tall row: a long page scrolls inside its window, so the
-		   sidebar (Settings and Log out at its foot) always stays in view. */
+		   sidebar (Settings, Updates, Theme and Log out at its foot) always stays in view. */
 		grid-template-rows: minmax(0, 1fr);
 		gap: var(--win-gap);
 		padding: var(--win-gap);

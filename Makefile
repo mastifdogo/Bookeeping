@@ -60,7 +60,7 @@ release: build runtime
 	@echo "dist/ledger-web-$(VERSION).tar.gz"
 
 # Proxmox LXC template with Ledger + PostgreSQL pre-installed (needs root and
-# mmdebstrap). SUITE=trixie (Debian 13, default), bookworm, noble or jammy.
+# mmdebstrap). SUITE=trixie (Debian 13, default) or bookworm.
 lxc-template: release
 	deploy/lxc-template/build-lxc-template.sh --suite $(SUITE) --arch $(ARCH) --release $(REL).tar.gz
 

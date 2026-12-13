@@ -106,14 +106,15 @@ its SHA-256 checksum.
 
 ```sh
 make lxc-template                 # dist/debian-13-ledger_<version>_amd64.tar.zst
-make lxc-template SUITE=noble     # Ubuntu 24.04 (also bookworm, jammy; ARCH=arm64)
+make lxc-template SUITE=bookworm  # Debian 12 instead; ARCH=arm64 for ARM
 ```
 
 Upload it under **CT Templates**, create an unprivileged container with
 nesting enabled, add the CSV bind mount
 (`pct set <ctid> -mp0 /mnt/pve/truenas/ledger,mp=/app/csv_data`) and start it.
 On first boot each container creates its own database, database password and
-`admin` login. Log in with the password `1234`; Ledger then asks you to
+`admin` login with a generated password: read it on the Proxmox host with
+`pct exec <ctid> -- cat /root/ledger-admin-password`. Ledger then asks you to
 choose your own password or 4-digit passcode. Details are in
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#alternative-a-ready-made-lxc-template).
 
@@ -138,18 +139,29 @@ permissions, HTTPS behind a reverse proxy, backup/restore and troubleshooting.
 
 ### Publishing a release
 
-Push a version tag. GitHub Actions (`.github/workflows/release.yml`) runs the
-unit and PostgreSQL integration tests, then builds the release tarball and the
-Debian 13 LXC template (an Ubuntu one can be built by hand, see above), and
-attaches them with `SHA256SUMS`
-to a GitHub Release:
+Every push runs CI (`.github/workflows/ci.yml`): the unit and PostgreSQL
+integration tests, and a build of the Debian 13 LXC template checked with
+`deploy/lxc-template/check-template.py`. Release only a commit CI passed for.
+
+The Release workflow (`.github/workflows/release.yml`) runs the tests again,
+builds the release tarball (and the LXC template when the middle number goes
+up) and attaches them with `SHA256SUMS` to a GitHub Release. Start it from
+**Actions → Release → Run workflow** with a tag, or through the API:
 
 ```sh
-git tag v0.4.0 && git push origin v0.4.0
+gh api -X POST repos/mastifdogo/Bookeeping/actions/workflows/release.yml/dispatches \
+  -f ref=main -f 'inputs[tag]=v0.4.0'
 ```
 
-Or use **Actions → Release → Run workflow** and enter a tag. Tags with a
-suffix (`v0.5.0-rc.1`) are published as pre-releases.
+Pushing a tag (`git tag v0.4.0 && git push origin v0.4.0`) does the same.
+Where neither is possible, push a release branch made from `main`; the
+workflow takes the tag from its name and deletes the branch afterwards:
+
+```sh
+git push origin origin/main:refs/heads/release/v0.4.0            # or release-template/v0.4.0 to rebuild the template too
+```
+
+Tags with a suffix (`v0.5.0-rc.1`) are published as pre-releases.
 
 ## Layout
 
@@ -750,6 +762,13 @@ from the sidebar (or **Reopen**).
 edge of a column heading, or of a text box or dropdown, to make it wider or
 narrower; double-click the edge to put it back. Each browser remembers the
 sizes, page by page.
+
+### Light or dark
+
+The sidebar's foot is **Settings**, **Updates** (server admins), **Theme** and
+**Log out**. **Theme** goes System → Light → Dark; **Settings → UI** offers
+the same choice. System follows the device. The choice is remembered in
+this browser, and every open Ledger tab and pane follows it.
 
 ### Background picture
 
