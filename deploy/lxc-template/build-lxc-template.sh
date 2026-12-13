@@ -110,7 +110,7 @@ done
 #   /etc/network/interfaces.
 packages=(
 	systemd-sysv dbus login iproute2 iputils-ping ifupdown isc-dhcp-client openssh-server
-	ca-certificates curl less nano procps tzdata smbclient debian-archive-keyring
+	ca-certificates curl less nano procps tzdata debian-archive-keyring
 )
 # PostgreSQL 18, from the PostgreSQL project's repository (installed inside
 # the image below): Debian's own is older (13 has 17, 12 has 15).

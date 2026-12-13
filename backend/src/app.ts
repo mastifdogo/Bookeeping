@@ -8,7 +8,7 @@ import { integrationsDir } from "./integrations.ts";
 import { gmailEndpoints, type GoogleEndpoints as GmailEndpoints, type PendingAuth } from "./gmail.ts";
 import { OrgPools, routedPool } from "./orgs.ts";
 import type { DocwikiState } from "./docwiki.ts";
-import { backupStateDir, googleEndpoints, type DeviceCode, type GoogleEndpoints } from "./backup.ts";
+import { backupStateDir } from "./backup.ts";
 
 /** Shared dependencies for handlers and ledger operations. */
 export interface App {
@@ -37,10 +37,10 @@ export interface App {
 	modules: ModuleHost;
 	/** AI and Gmail settings (integrationsDir), Gmail endpoints and a pending OAuth attempt. */
 	integrations: { dir: string; gmail: GmailEndpoints; pendingGmail: PendingAuth | null };
-	/** Backups: state directory (each organization's settings and status are inside), main database URL, Google endpoints; per organization (database name, "" for the main books): a pending Drive connection, a running backup, a restore being prepared. */
 	/** Copying documents to DocWiki: the copy running now and the latest one. */
 	docwiki: DocwikiState;
-	backup: { dir: string; databaseUrl: string; google: GoogleEndpoints; device: Map<string, DeviceCode>; running: Map<string, Promise<unknown>>; restoring: Map<string, Promise<unknown>> };
+	/** Backups: state directory (each organization's settings and status are inside), main database URL; per organization (database name, "" for the main books): a running backup, a restore being prepared. */
+	backup: { dir: string; databaseUrl: string; running: Map<string, Promise<unknown>>; restoring: Map<string, Promise<unknown>> };
 }
 
 export function newApp(
@@ -55,7 +55,6 @@ export function newApp(
 		modulesDir?: string;
 		databaseUrl?: string;
 		backupDir?: string;
-		google?: GoogleEndpoints;
 		integrationsDir?: string;
 		gmail?: GmailEndpoints;
 		provisionOrg?: (dbName: string) => Promise<void>;
@@ -80,6 +79,6 @@ export function newApp(
 		modules: new ModuleHost(cfg.modulesDir ?? modulesDir()),
 		integrations: { dir: cfg.integrationsDir ?? integrationsDir(), gmail: cfg.gmail ?? gmailEndpoints(), pendingGmail: null },
 		docwiki: { running: null, last: null },
-		backup: { dir: cfg.backupDir ?? backupStateDir(), databaseUrl: cfg.databaseUrl ?? "", google: cfg.google ?? googleEndpoints(), device: new Map(), running: new Map(), restoring: new Map() },
+		backup: { dir: cfg.backupDir ?? backupStateDir(), databaseUrl: cfg.databaseUrl ?? "", running: new Map(), restoring: new Map() },
 	};
 }

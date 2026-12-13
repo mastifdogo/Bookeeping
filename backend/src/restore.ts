@@ -30,7 +30,7 @@ import { createReadStream, promises as fsp } from "node:fs";
 import path from "node:path";
 import { log } from "./log.ts";
 import { readSmallFile, writeFileAtomic } from "./update.ts";
-import { type OrgSettingsFile, checkDump, fetchDriveBackup, fetchShareBackup, isBackupFolder, orgBackupDir, readOrgConfig, runBackup, type GoogleEndpoints } from "./backup.ts";
+import { type OrgSettingsFile, checkDump, fetchShareBackup, isBackupFolder, localCopy, orgBackupDir, readOrgConfig, runBackup } from "./backup.ts";
 
 export const RESTORE_RUN_NOW_FILE = "restore-run-now";
 export const RESTORE_STATUS_FILE = "restore-status.json";
@@ -44,7 +44,7 @@ export interface RestoreStatus {
 	message: string;
 	/** The backup folder being restored. */
 	backup: string;
-	source: "" | "share" | "google" | "upload";
+	source: "" | "share" | "upload";
 	started_at: string | null;
 	finished_at: string | null;
 	requested_by: string;
@@ -158,9 +158,8 @@ export interface PrepareOptions {
 	/** The organization's database and files directory. */
 	databaseUrl: string;
 	csvDir: string;
-	google: GoogleEndpoints;
-	/** "upload": a dump file the admin uploaded (uploadDir), instead of a backup folder at a destination. */
-	source: "share" | "google" | "upload";
+	/** "upload": a dump file the admin uploaded (uploadDir), instead of a backup folder on the NFS export. */
+	source: "share" | "upload";
 	backup: string;
 	requestedBy: string;
 	now?: () => number;
@@ -190,12 +189,19 @@ export async function prepareRestore(o: PrepareOptions): Promise<RestoreStatus> 
 		if ((await readSmallFile(reqFile)) !== null) throw new Error("another restore is waiting for the server; try again in a few minutes");
 		await writeRestoreStatus(backupDir, status);
 		const config = await readOrgConfig(o.baseDir, o.db);
-		const saved = await runBackup({ dir: backupDir, config, databaseUrl: o.databaseUrl, trigger: "manual", google: o.google, csvDir: o.csvDir, now: o.now });
-		if (!saved.ok) throw new Error(`the backup of the current data failed (${saved.status.message})`);
-		if (saved.status.file === o.backup) throw new Error("that is the backup that was just made");
+		let savedAs: string;
+		if (config.share.enabled) {
+			const saved = await runBackup({ dir: backupDir, config, databaseUrl: o.databaseUrl, trigger: "manual", csvDir: o.csvDir, now: o.now });
+			if (!saved.ok) throw new Error(`the backup of the current data failed (${saved.status.message})`);
+			if (saved.status.file === o.backup) throw new Error("that is the backup that was just made");
+			savedAs = saved.status.file ?? "";
+		} else {
+			// No NFS export (an uploaded dump): the current data is kept on the server instead.
+			savedAs = path.basename(await localCopy(backupDir, o.databaseUrl, now(), config.schedule.timezone));
+		}
 
 		status.phase = "fetch";
-		status.message = `Current data saved as ${saved.status.file}. Fetching ${labelOf(o.backup)}…`;
+		status.message = `Current data saved as ${savedAs}. Fetching ${labelOf(o.backup)}…`;
 		await writeRestoreStatus(backupDir, status);
 		await fsp.rm(path.join(backupDir, "restore"), { recursive: true, force: true });
 		if (o.source === "upload") {
@@ -204,15 +210,14 @@ export async function prepareRestore(o: PrepareOptions): Promise<RestoreStatus> 
 				throw new Error("upload the dump file first");
 			});
 			await fsp.rm(uploadDir(backupDir), { recursive: true, force: true });
-		} else if (o.source === "google") await fetchDriveBackup(config.google, o.google, o.backup, staging);
-		else await fetchShareBackup(config.share, path.join(backupDir, "tmp"), o.backup, staging);
+		} else await fetchShareBackup(config.share, path.join(backupDir, "tmp"), o.backup, staging);
 		if (!(await fsp.lstat(path.join(staging, "ledger.dump")).catch(() => null))?.isFile()) throw new Error(`${labelOf(o.backup)} has no ledger.dump`);
 		await checkDump(path.join(staging, "ledger.dump")).catch(() => {
 			throw new Error(`ledger.dump in ${labelOf(o.backup)} is damaged or not a database dump`);
 		});
 
 		status.phase = "waiting";
-		status.message = `Current data saved as ${saved.status.file}. Ledger will stop for a moment while it switches to ${labelOf(o.backup)}…`;
+		status.message = `Current data saved as ${savedAs}. Ledger will stop for a moment while it switches to ${labelOf(o.backup)}…`;
 		await writeRestoreStatus(backupDir, status);
 		const req: RestoreRequest = { db: o.db, backup: o.backup, source: o.source, requested_by: o.requestedBy, started_at: status.started_at! };
 		await writeFileAtomic(reqFile, JSON.stringify(req) + "\n", 0o640);
@@ -392,7 +397,7 @@ export async function performRestore(o: RestoreOptions): Promise<boolean> {
 		phase: "restore",
 		message: "Restoring the books…",
 		backup: String(req.backup),
-		source: req.source === "google" ? "google" : req.source === "upload" ? "upload" : "share",
+		source: req.source === "upload" ? "upload" : "share",
 		started_at: typeof req.started_at === "string" ? req.started_at : new Date(now()).toISOString(),
 		requested_by: String(req.requested_by ?? "").slice(0, 100),
 	};

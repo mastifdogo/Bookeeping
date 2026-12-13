@@ -1,22 +1,24 @@
-// Database backups to a network share (SMB/CIFS: TrueNAS, Synology, Windows,
-// Samba, ... reached with smbclient; an NFS export, reached with Ledger's own
-// NFSv4.2 client in nfs.ts; or any folder mounted into the container), to
-// Google Drive, or both, on a schedule set in the app.
+// Database backups to an NFS export, reached with Ledger's own NFSv4.2
+// client (nfs.ts), so nothing is mounted and it works in an unprivileged
+// container, on a schedule set in the app. (Ledger up to 0.46 could also back
+// up to an SMB share, a mounted folder or Google Drive; their settings are
+// dropped when the settings are next read.)
 //
 //   ledger backup run            back up now (ledger-backup.service; the updater
 //                                runs it before installing a release)
 //   ledger backup run --if-due   only if the schedule says so (ledger-backup.timer)
 //
+// With no NFS export set, backups are off: `ledger backup run` then keeps a
+// local copy of each database on the server (BACKUP_STATE_DIR/local, the two
+// newest), so an update still has a way back, and the dashboard says so.
+//
 // The app runs the same code for "Back up now". Settings and the outcome of
 // the last run live in BACKUP_STATE_DIR (default /var/lib/ledger/backup, owned
-// by the ledger user, mode 0700), outside the database, so the Google
-// credentials are not inside the dumps.
+// by the ledger user, mode 0700), outside the database.
 
 import { spawn } from "node:child_process";
-import { createReadStream, createWriteStream, promises as fsp } from "node:fs";
+import { promises as fsp } from "node:fs";
 import path from "node:path";
-import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import pg from "pg";
 import { getTypeParser, withDatabase } from "./db.ts";
 import { csvRecord } from "./csv.ts";
@@ -47,48 +49,20 @@ export interface BackupSchedule {
 
 export interface ShareTarget {
 	enabled: boolean;
-	/**
-	 * "smb": Ledger connects to the SMB share itself; "nfs": Ledger connects to
-	 * the NFS export itself; "folder": a directory already mounted into the container.
-	 */
-	mode: "smb" | "nfs" | "folder";
-	/** folder: the directory inside the container. */
-	path: string;
-	/**
-	 * smb and nfs: the server's name or IP address, the share's name (nfs: the
-	 * export's path, e.g. /mnt/tank/backups) and a folder inside it.
-	 */
+	/** The NFS server's name or IP address, the export's path (e.g. /mnt/tank/backups) and a folder inside it. */
 	server: string;
 	share: string;
 	directory: string;
-	username: string;
-	password: string;
-	/** smb: the workgroup or Windows domain ("" for none). */
-	domain: string;
-	/** nfs: the user and group ids Ledger sends (AUTH_SYS); a Mapall user on the NAS overrides them. */
+	/** The user and group ids Ledger sends (AUTH_SYS); a Mapall user on the NAS overrides them. */
 	uid: number;
 	gid: number;
-	/** Dumps older than this many days are deleted. */
+	/** Backups older than this many days are deleted. */
 	keep_days: number;
-}
-
-export interface GoogleTarget {
-	enabled: boolean;
-	client_id: string;
-	client_secret: string;
-	refresh_token: string;
-	/** The "Ledger backups" folder Ledger created in the user's Drive. */
-	folder_id: string;
-	/** The connected account's email address. */
-	account: string;
-	/** How many dumps to keep in the folder. */
-	keep_count: number;
 }
 
 export interface BackupConfig {
 	schedule: BackupSchedule;
 	share: ShareTarget;
-	google: GoogleTarget;
 	/** Also save CSV copies beside each dump: the General Ledger and each module's tables. */
 	include_csv: boolean;
 }
@@ -96,7 +70,7 @@ export interface BackupConfig {
 export type BackupState = "idle" | "running" | "ok" | "warning" | "error";
 
 export interface TargetResult {
-	target: "share" | "google";
+	target: "share";
 	ok: boolean;
 	message: string;
 }
@@ -112,7 +86,7 @@ export interface BackupStatus {
 	results: TargetResult[];
 	last_scheduled_for: string | null;
 	/** When each destination last received a backup. */
-	last_ok: { share: string | null; google: string | null };
+	last_ok: { share: string | null };
 }
 
 const EMPTY_STATUS: BackupStatus = {
@@ -125,7 +99,7 @@ const EMPTY_STATUS: BackupStatus = {
 	size_bytes: null,
 	results: [],
 	last_scheduled_for: null,
-	last_ok: { share: null, google: null },
+	last_ok: { share: null },
 };
 
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
@@ -170,52 +144,62 @@ export function folderTime(name: string): number | null {
 	return local - offset * 60_000;
 }
 
-/** The share must be under one of these (the systemd units let Ledger write only there). */
-function allowedRoots(): string[] {
-	return process.env.BACKUP_SHARE_ROOTS?.split(":").filter((r) => r.startsWith("/")) ?? ["/app/csv_data", "/mnt"];
-}
-
 function localTimeZone(): string {
 	const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
 	return tz && isTimeZone(tz) ? tz : "UTC";
 }
 
-/** Before anything is saved: what the old shell script did (nightly, BACKUP_DIR from ledger.env). */
+/** Before anything is saved: no NFS export, so backups are off. */
 export function defaultConfig(env: NodeJS.ProcessEnv = process.env): BackupConfig {
 	const keep = Number.parseInt(env.BACKUP_KEEP_DAYS ?? "", 10);
 	return {
 		schedule: { enabled: true, days: [0, 1, 2, 3, 4, 5, 6], time: "02:30", timezone: localTimeZone() },
-		share: {
-			enabled: true,
-			mode: "folder",
-			path: env.BACKUP_DIR || "/app/csv_data/backups",
-			server: "",
-			share: "",
-			directory: "ledger-backups",
-			username: "",
-			password: "",
-			domain: "",
-			uid: 990,
-			gid: 990,
-			keep_days: Number.isInteger(keep) && keep >= 1 && keep <= 3650 ? keep : 30,
-		},
-		google: { enabled: false, client_id: "", client_secret: "", refresh_token: "", folder_id: "", account: "", keep_count: 30 },
+		share: { enabled: false, server: "", share: "", directory: "ledger-backups", uid: 990, gid: 990, keep_days: Number.isInteger(keep) && keep >= 1 && keep <= 3650 ? keep : 30 },
 		include_csv: true,
 	};
 }
 
+/** What readConfig keeps of a saved share: an NFS export only; anything else (SMB, a folder) means backups are off. */
+function savedShare(v: Record<string, unknown> | undefined, def: ShareTarget): ShareTarget {
+	const keep = Number.isInteger(v?.keep_days) && (v!.keep_days as number) >= 1 && (v!.keep_days as number) <= 3650 ? (v!.keep_days as number) : def.keep_days;
+	// Saved by this version: no mode. Saved by an older one: mode says which destination
+	// (an older file without mode, but with a user name or path, was an SMB share or a folder).
+	const nfs = v !== undefined && ("mode" in v ? v.mode === "nfs" : !["username", "password", "domain", "path"].some((k) => k in v));
+	if (!nfs) return { ...def, keep_days: keep };
+	const str = (k: string, d: string) => (typeof v![k] === "string" ? (v[k] as string) : d);
+	const id = (k: string) => (Number.isInteger(v[k]) && (v[k] as number) >= 0 ? (v[k] as number) : 990);
+	const server = str("server", "");
+	const share = str("share", "");
+	return { enabled: v.enabled === true && server !== "" && share !== "", server, share, directory: str("directory", def.directory), uid: id("uid"), gid: id("gid"), keep_days: keep };
+}
+
 export async function readConfig(dir: string): Promise<BackupConfig> {
 	const def = defaultConfig();
-	const text = await readSmallFile(path.join(dir, CONFIG_FILE));
+	const file = path.join(dir, CONFIG_FILE);
+	const text = await readSmallFile(file);
 	if (text === null) return def;
+	let v: Record<string, unknown>;
 	try {
-		const v = JSON.parse(text) as Partial<BackupConfig> & { truenas?: Partial<ShareTarget> };
-		// Ledger ≤ 0.11.2 called the share "truenas" and only wrote to a mounted folder.
-		const share = v.share ?? (v.truenas ? { ...v.truenas, mode: "folder" as const } : {});
-		return { schedule: { ...def.schedule, ...v.schedule }, share: { ...def.share, ...share }, google: { ...def.google, ...v.google }, include_csv: v.include_csv !== false };
+		v = JSON.parse(text) as Record<string, unknown>;
 	} catch {
 		return def;
 	}
+	const obj = (x: unknown) => (x && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : undefined);
+	const c: BackupConfig = {
+		schedule: { ...def.schedule, ...(obj(v.schedule) as Partial<BackupSchedule> | undefined) },
+		share: savedShare(obj(v.share) ?? (obj(v.truenas) ? { ...obj(v.truenas), mode: "folder" } : undefined), def.share),
+		include_csv: v.include_csv !== false,
+	};
+	// Settings from a version with other destinations (an SMB password, Google tokens):
+	// written back without them, by the user who owns the settings (not root, whose
+	// file the app could no longer read).
+	const share = obj(v.share);
+	const stale = "google" in v || "truenas" in v || (share !== undefined && Object.keys(share).some((k) => !["enabled", "server", "share", "directory", "uid", "gid", "keep_days"].includes(k)));
+	if (stale) {
+		const st = await fsp.stat(file).catch(() => null);
+		if (st && process.getuid?.() === st.uid) await writeConfig(dir, c).catch((e: Error) => log.warn("backup settings: could not drop the old destinations", { err: e.message }));
+	}
+	return c;
 }
 
 /**
@@ -231,8 +215,7 @@ export function orgBackupDir(base: string, db: string): string {
  * An organization's backup settings. Until its admins save their own, another
  * organization follows the main books' schedule and share, in a folder of its
  * own (named after its database) inside the main books' backup folder, so
- * its books are backed up from the start. Google Drive is connected per
- * organization.
+ * its books are backed up from the start.
  */
 export async function readOrgConfig(base: string, db: string): Promise<BackupConfig> {
 	if (!db) return readConfig(base);
@@ -242,8 +225,7 @@ export async function readOrgConfig(base: string, db: string): Promise<BackupCon
 	return {
 		schedule: { ...main.schedule },
 		include_csv: main.include_csv,
-		share: { ...main.share, path: path.posix.join(main.share.path, db), directory: main.share.directory ? `${main.share.directory}/${db}` : db },
-		google: { ...defaultConfig().google, keep_count: main.google.keep_count },
+		share: { ...main.share, directory: main.share.directory ? `${main.share.directory}/${db}` : db },
 	};
 }
 
@@ -256,9 +238,10 @@ export async function readBackupStatus(dir: string): Promise<BackupStatus> {
 	const text = await readSmallFile(path.join(dir, STATUS_FILE));
 	if (text === null) return { ...EMPTY_STATUS };
 	try {
-		const v = JSON.parse(text) as Partial<BackupStatus> & { last_ok?: { truenas?: string | null } };
-		const results = (v.results ?? []).map((r) => ({ ...r, target: (r.target as string) === "truenas" ? ("share" as const) : r.target }));
-		return { ...EMPTY_STATUS, ...v, results, last_ok: { share: v.last_ok?.share ?? v.last_ok?.truenas ?? null, google: v.last_ok?.google ?? null } };
+		const v = JSON.parse(text) as Partial<BackupStatus> & { last_ok?: { share?: string | null; truenas?: string | null } };
+		// Results for destinations that are gone (Google Drive) are left out.
+		const results = (v.results ?? []).filter((r) => (r.target as string) !== "google").map((r) => ({ ...r, target: "share" as const }));
+		return { ...EMPTY_STATUS, ...v, results, last_ok: { share: v.last_ok?.share ?? v.last_ok?.truenas ?? null } };
 	} catch {
 		return { ...EMPTY_STATUS };
 	}
@@ -274,39 +257,16 @@ export async function backupsInstalled(dir: string): Promise<boolean> {
 	return (await fsp.stat(dir).catch(() => null))?.isDirectory() ?? false;
 }
 
-/** A share path Ledger may write to; throws ValidationError otherwise. */
-export function checkSharePath(p: string, err: ValidationError, field = "share.path"): string {
-	const norm = path.posix.normalize(p);
-	if (!p.startsWith("/") || norm !== p.replace(/\/+$/, "") || p.includes("\0")) err.add(field, "must be an absolute path such as /app/csv_data/backups");
-	else if (!allowedRoots().some((r) => norm.startsWith(r + "/"))) err.add(field, `must be inside ${allowedRoots().join(" or ")}`);
-	return norm;
-}
-
 // ---------------------------------------------------------------------------
 // Settings as the app shows and saves them
 // ---------------------------------------------------------------------------
 
-/** Settings without secrets, for the browser. */
+/** Settings for the browser (NFS has no secrets). */
 export function publicConfig(c: BackupConfig) {
-	return {
-		schedule: c.schedule,
-		include_csv: c.include_csv,
-		share: { ...c.share, password: undefined, has_password: c.share.password !== "" },
-		google: {
-			enabled: c.google.enabled,
-			client_id: c.google.client_id,
-			has_client_secret: c.google.client_secret !== "",
-			connected: c.google.refresh_token !== "",
-			account: c.google.account,
-			keep_count: c.google.keep_count,
-		},
-	};
+	return { schedule: c.schedule, include_csv: c.include_csv, share: c.share };
 }
 
-/**
- * Applies a change from the settings page. client_secret: omitted or null
- * keeps the saved one. Changing the client ID disconnects the account.
- */
+/** Applies a change from the settings page. */
 export function applyConfigChange(c: BackupConfig, v: unknown): BackupConfig {
 	const err = new ValidationError();
 	const o = (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as Record<string, unknown>;
@@ -320,7 +280,7 @@ export function applyConfigChange(c: BackupConfig, v: unknown): BackupConfig {
 		for (const key of Object.keys(x)) if (!keys.includes(key)) err.add(`${k}.${key}`, "unknown field");
 		return x as Record<string, unknown>;
 	};
-	for (const k of Object.keys(o)) if (!["schedule", "share", "google", "include_csv"].includes(k)) err.add(k, "unknown field");
+	for (const k of Object.keys(o)) if (!["schedule", "share", "include_csv"].includes(k)) err.add(k, "unknown field");
 	if (o.include_csv !== undefined && typeof o.include_csv !== "boolean") err.add("include_csv", "must be true or false");
 	const next: BackupConfig = structuredClone(c);
 	if (typeof o.include_csv === "boolean") next.include_csv = o.include_csv;
@@ -337,173 +297,46 @@ export function applyConfigChange(c: BackupConfig, v: unknown): BackupConfig {
 		next.schedule = { enabled: s.enabled as boolean, days: [...((days as number[]) ?? [])].sort((a, b) => a - b), time: s.time as string, timezone: s.timezone as string };
 	}
 
-	const t = obj("share", ["enabled", "mode", "path", "server", "share", "directory", "username", "password", "domain", "uid", "gid", "keep_days"]);
+	const t = obj("share", ["enabled", "server", "share", "directory", "uid", "gid", "keep_days"]);
 	if (t) next.share = checkShare(t, c.share, err);
-
-	const g = obj("google", ["enabled", "client_id", "client_secret", "keep_count"]);
-	if (g) {
-		if (typeof g.enabled !== "boolean") err.add("google.enabled", "must be true or false");
-		const id = typeof g.client_id === "string" ? g.client_id.trim() : "";
-		if (id !== "" && !/^[0-9A-Za-z._-]{3,200}\.apps\.googleusercontent\.com$/.test(id)) err.add("google.client_id", "must be an OAuth client ID ending in .apps.googleusercontent.com");
-		if (g.client_secret !== undefined && g.client_secret !== null && (typeof g.client_secret !== "string" || g.client_secret.length > 200 || /\s/.test(g.client_secret))) {
-			err.add("google.client_secret", "is not valid");
-		}
-		if (!Number.isInteger(g.keep_count) || (g.keep_count as number) < 1 || (g.keep_count as number) > 1000) err.add("google.keep_count", "must be 1 to 1000");
-		if (g.enabled === true && id === "") err.add("google.client_id", "is required to back up to Google Drive");
-		const changedClient = id !== c.google.client_id;
-		next.google = {
-			...c.google,
-			enabled: g.enabled as boolean,
-			client_id: id,
-			client_secret: typeof g.client_secret === "string" ? g.client_secret : changedClient ? "" : c.google.client_secret,
-			keep_count: g.keep_count as number,
-		};
-		if (changedClient) Object.assign(next.google, { refresh_token: "", folder_id: "", account: "" });
-	}
 	err.throwIfAny();
 	return next;
 }
 
 // ---------------------------------------------------------------------------
-// Network share: SMB through smbclient, or a mounted directory
+// The NFS export
 // ---------------------------------------------------------------------------
 
-const SMB_NAME = /^[^\\/:*?"<>|;\x00-\x1f]{1,80}$/;
+const NAME = /^[^\\/:*?"<>|;\x00-\x1f]{1,80}$/;
 
-/**
- * Validates share settings from the page. password: omitted or null keeps the
- * saved one (when the server and user stay the same), "" clears it.
- */
+/** Validates the export's settings from the page. Turned off, an empty server and export are fine. */
 export function checkShare(t: Record<string, unknown>, cur: ShareTarget, err: ValidationError): ShareTarget {
 	const str = (k: string) => (typeof t[k] === "string" ? (t[k] as string).trim() : t[k] === undefined ? "" : (err.add(`share.${k}`, "must be text"), ""));
 	if (typeof t.enabled !== "boolean") err.add("share.enabled", "must be true or false");
-	const mode = t.mode === undefined ? "smb" : t.mode;
-	if (mode !== "smb" && mode !== "nfs" && mode !== "folder") err.add("share.mode", "must be smb, nfs or folder");
 	if (!Number.isInteger(t.keep_days) || (t.keep_days as number) < 1 || (t.keep_days as number) > 3650) err.add("share.keep_days", "must be 1 to 3650 days");
-	const server = str("server").replace(/^\\\\|^smb:\/\//, "").replace(/\/+$/, "");
-	const share = mode === "nfs" ? str("share").replace(/(.)\/+$/, "$1") : str("share").replace(/^\/+|\/+$/g, "");
+	const server = str("server").replace(/^nfs:\/\//, "").replace(/\/+$/, "");
+	const share = str("share").replace(/(.)\/+$/, "$1");
 	const directory = str("directory").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
-	const username = str("username");
-	const domain = str("domain");
-	let path_ = cur.path;
-	if (mode === "folder") path_ = typeof t.path === "string" ? checkSharePath(t.path, err) : (err.add("share.path", "is required"), "");
-	if (mode === "smb" || mode === "nfs") {
-		if (!/^[A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?$|^\[[0-9A-Fa-f:]+\]$/.test(server)) err.add("share.server", "must be a server name or IP address, e.g. truenas.local or 192.168.1.20");
-		if (mode === "smb" && !SMB_NAME.test(share)) err.add("share.share", "must be the share's name, e.g. backups");
-		if (mode === "nfs" && (!share.startsWith("/") || share.length > 1000 || /[\x00-\x1f]/.test(share))) err.add("share.share", "must be the export's path, e.g. /mnt/tank/backups");
-		if (directory !== "" && (directory.length > 200 || !directory.split("/").every((d) => SMB_NAME.test(d) && d !== "." && d !== ".."))) err.add("share.directory", "must be a folder inside the share, e.g. ledger/backups");
-	}
+	const check = t.enabled === true || server !== "" || share !== "";
+	if (check && !/^[A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?$|^\[[0-9A-Fa-f:]+\]$/.test(server)) err.add("share.server", "must be the NFS server's name or IP address, e.g. truenas.local or 192.168.1.20");
+	if (check && (!share.startsWith("/") || share.length > 1000 || /[\x00-\x1f]/.test(share))) err.add("share.share", "must be the export's path, e.g. /mnt/tank/backups");
+	if (directory !== "" && (directory.length > 200 || !directory.split("/").every((d) => NAME.test(d) && d !== "." && d !== ".."))) err.add("share.directory", "must be a folder inside the export, e.g. ledger/backups");
 	const id = (k: "uid" | "gid") => {
 		if (t[k] === undefined) return cur[k] ?? 990;
 		if (!Number.isInteger(t[k]) || (t[k] as number) < 0 || (t[k] as number) > 4294967294) err.add(`share.${k}`, "must be a number from 0 to 4294967294");
 		return t[k] as number;
 	};
-	const uid = id("uid");
-	const gid = id("gid");
-	if (mode === "smb") {
-		if (username.length > 100 || /[\x00-\x1f]/.test(username)) err.add("share.username", "is not valid");
-		if (domain.length > 100 || /[\x00-\x1f]/.test(domain)) err.add("share.domain", "is not valid");
-	}
-	let password = server === cur.server && username === cur.username ? cur.password : "";
-	if (t.password !== undefined && t.password !== null) {
-		if (typeof t.password !== "string" || t.password.length > 200 || /[\x00-\x1f]/.test(t.password)) err.add("share.password", "is not valid");
-		else password = t.password;
-	}
-	return { enabled: t.enabled as boolean, mode: mode as ShareTarget["mode"], path: path_, server, share, directory, username, password, domain, uid, gid, keep_days: t.keep_days as number };
+	return { enabled: t.enabled as boolean, server, share, directory, uid: id("uid"), gid: id("gid"), keep_days: t.keep_days as number };
 }
 
-/** Where a dump goes, for messages: \\server\share\folder, server:/export/folder or the mounted path. */
+/** Where a backup goes, for messages: server:/export/folder. */
 export function shareLabel(t: ShareTarget): string {
-	if (t.mode === "nfs") return `${t.server}:${t.share}${t.directory ? `${t.share.endsWith("/") ? "" : "/"}${t.directory}` : ""}`;
-	return t.mode === "folder" ? t.path : `\\\\${t.server}\\${t.share}${t.directory ? "\\" + t.directory.replaceAll("/", "\\") : ""}`;
+	return `${t.server}:${t.share}${t.directory ? `${t.share.endsWith("/") ? "" : "/"}${t.directory}` : ""}`;
 }
 
-/** Runs smbclient against the share with the given commands; throws on any NT_STATUS error. */
-async function smbclient(t: ShareTarget, workDir: string, commands: string[], opts: { ignoreErrors?: boolean } = {}): Promise<string> {
-	await fsp.mkdir(workDir, { recursive: true, mode: 0o700 });
-	// The password goes in a file only this user can read, never on the command line.
-	const auth = path.join(workDir, `.smb-auth-${process.pid}-${Date.now()}`);
-	const lines = [`username = ${t.username || "guest"}`, `password = ${t.password}`, ...(t.domain ? [`domain = ${t.domain}`] : [])];
-	await fsp.writeFile(auth, lines.join("\n") + "\n", { mode: 0o600 });
-	// Its own small config: Ledger's services may only write to their state directory.
-	const state = path.join(workDir, "smb");
-	const conf = path.join(state, "smb.conf");
-	await fsp.mkdir(state, { recursive: true, mode: 0o700 });
-	const dirs = ["lock directory", "state directory", "cache directory", "private dir", "ncalrpc dir"].map((k) => `\t${k} = ${state}`);
-	// ledger.service only allows AF_UNIX/INET/INET6 sockets, so smbclient can't
-	// list the network interfaces itself (netlink); give it one so it doesn't
-	// stop with "Could not determine network interfaces". Names are found by
-	// DNS / /etc/hosts.
-	const conf_ = ["[global]", ...dirs, "\tclient min protocol = SMB2", "\tinterfaces = 127.0.0.1/8", "\tname resolve order = host wins bcast", ""];
-	await fsp.writeFile(conf, conf_.join("\n"), { mode: 0o600 });
-	try {
-		const out = await runCapture(SMBCLIENT(), ["-s", conf, `//${t.server}/${t.share}`, "-A", auth, "-m", "SMB3", "-t", "20", "-c", commands.join("; ")]);
-		const bad = /(NT_STATUS_[A-Z_]+)/.exec(out);
-		if (bad && !opts.ignoreErrors) throw new Error(smbError(bad[1]!, out));
-		return out;
-	} catch (e) {
-		const m = /(NT_STATUS_[A-Z_]+)/.exec((e as Error).message);
-		// A command that may fail (e.g. deleting what isn't there): only a connection or login problem counts.
-		if (m && opts.ignoreErrors && !/LOGON_FAILURE|BAD_NETWORK_NAME|HOST_UNREACHABLE|CONNECTION_REFUSED|IO_TIMEOUT|UNSUCCESSFUL|NOT_FOUND\b/.test(m[1]!)) return (e as Error).message;
-		if (m && !(e as Error).message.startsWith("SMB:")) throw new Error(smbError(m[1]!, (e as Error).message));
-		if ((e as NodeJS.ErrnoException).code === "ENOENT") throw new Error("smbclient is not installed on the server (apt install smbclient)");
-		throw e;
-	} finally {
-		await fsp.rm(auth, { force: true });
-	}
-}
-
-const SMBCLIENT = () => process.env.LEDGER_SMBCLIENT || "smbclient";
-
-function smbError(status: string, out: string): string {
-	const why: Record<string, string> = {
-		NT_STATUS_LOGON_FAILURE: "the user name or password is wrong",
-		NT_STATUS_ACCESS_DENIED: "that user may not write there",
-		NT_STATUS_BAD_NETWORK_NAME: "there is no share by that name on the server",
-		NT_STATUS_OBJECT_NAME_NOT_FOUND: "the folder could not be created or found",
-		NT_STATUS_OBJECT_PATH_NOT_FOUND: "the folder could not be created or found",
-		NT_STATUS_HOST_UNREACHABLE: "the server can't be reached (check its name, or use its IP address)",
-		NT_STATUS_NOT_FOUND: "the server's name couldn't be found; use its IP address or full name (e.g. truenas.local)",
-		NT_STATUS_IO_TIMEOUT: "the server didn't answer",
-		NT_STATUS_CONNECTION_REFUSED: "the server refused the connection (is SMB turned on?)",
-		NT_STATUS_UNSUCCESSFUL: "the server can't be reached (check its name, or use its IP address)",
-		NT_STATUS_DISK_FULL: "the share is full",
-	};
-	return `SMB: ${why[status] ?? out.trim().split("\n").at(-1)} (${status})`;
-}
-
-/** cd commands for the share's folder, creating it first (errors for folders that exist are ignored). */
-async function smbEnterDir(t: ShareTarget, workDir: string): Promise<string[]> {
-	if (!t.directory) return [];
-	const parts = t.directory.split("/");
-	const mk = parts.map((_, i) => `mkdir "${parts.slice(0, i + 1).join("/")}"`);
-	await smbclient(t, workDir, mk, { ignoreErrors: true });
-	return [`cd "${t.directory}"`];
-}
-
-const freeSpace = (out: string) => {
-	const m = /(\d+) blocks of size (\d+)\. (\d+) blocks available/.exec(out);
-	return m ? Number(m[3]) * Number(m[2]) : null;
-};
-
-/** Checks the share can be written to; reports free space. */
+/** Checks the export can be written to; reports free space. */
 export async function testShare(t: ShareTarget, workDir: string): Promise<{ ok: boolean; message: string; free_bytes: number | null }> {
-	if (t.mode === "folder") return testFolder(t.path);
-	if (t.mode === "nfs") return testNfs(t, workDir);
-	try {
-		const cd = await smbEnterDir(t, workDir);
-		const probe = path.join(workDir, `ledger-write-test-${process.pid}`);
-		await fsp.writeFile(probe, "ok");
-		try {
-			const out = await smbclient(t, workDir, [...cd, `put "${probe}" ".ledger-write-test"`, `del ".ledger-write-test"`, "ls"]);
-			const free = freeSpace(out);
-			return { ok: true, message: `${shareLabel(t)} is writable${free !== null ? `; ${(free / 1024 ** 3).toFixed(1)} GiB free` : ""}.`, free_bytes: free };
-		} finally {
-			await fsp.rm(probe, { force: true });
-		}
-	} catch (e) {
-		return { ok: false, message: `Can't write to ${shareLabel(t)}: ${(e as Error).message}`, free_bytes: null };
-	}
+	return testNfs(t, workDir);
 }
 
 export interface BackupEntry {
@@ -513,34 +346,9 @@ export interface BackupEntry {
 	modified_at: string;
 }
 
-/** One line of smbclient's `ls`: name, attributes (D = folder), size, date. */
-function parseSmbLs(line: string): { name: string; dir: boolean; size: number; at: string } | null {
-	const m = /^\s+(\S+)\s+([A-Z]*)\s+(\d+)\s+\w{3} (\w{3}\s+\d+ [\d:]+ \d{4})$/.exec(line);
-	if (!m || m[1] === "." || m[1] === "..") return null;
-	return { name: m[1]!, dir: m[2]!.includes("D"), size: Number(m[3]), at: new Date(`${m[4]} UTC`).toISOString() };
-}
-
-/** The newest backups on the share, for the settings page: folders with their total size. */
-export async function listShareDumps(t: ShareTarget, workDir: string, limit = 10): Promise<BackupEntry[]> {
-	if (t.mode === "folder") return listFolderDumps(t.path, limit);
-	if (t.mode === "nfs") return listNfsDumps(t, limit).catch(() => []);
-	const out = await smbclient(t, workDir, [...(t.directory ? [`cd "${t.directory}"`] : []), "recurse ON", "ls"]).catch(() => "");
-	const entries = new Map<string, BackupEntry>();
-	let current = ""; // the folder the following lines list ("" = the backups folder itself)
-	for (const line of out.split("\n")) {
-		if (line.startsWith("\\")) {
-			// e.g. \ledger\nightly\ledger-2026-…: the share's folder, then the backup's.
-			current = line.trim().split("\\").find((p) => FOLDER_RE.test(p)) ?? "-";
-			continue;
-		}
-		const e = parseSmbLs(line);
-		if (!e) continue;
-		if (current === "") {
-			if (e.dir && FOLDER_RE.test(e.name)) entries.set(e.name, { name: e.name, size_bytes: 0, modified_at: e.at });
-			else if (!e.dir && DUMP_RE.test(e.name) && e.name.endsWith(".dump")) entries.set(e.name, { name: e.name, size_bytes: e.size, modified_at: e.at });
-		} else if (!e.dir && entries.has(current)) entries.get(current)!.size_bytes += e.size;
-	}
-	return newestFirst([...entries.values()]).slice(0, limit);
+/** The newest backups on the export, for the settings page: folders with their total size. */
+export async function listShareDumps(t: ShareTarget, _workDir: string, limit = 10): Promise<BackupEntry[]> {
+	return listNfsDumps(t, limit).catch(() => []);
 }
 
 const entryTime = (name: string) => folderTime(name) ?? dumpTime(name) ?? 0;
@@ -565,80 +373,12 @@ export const SETTINGS_FILE = "settings.json";
 // Names Ledger itself gives files and folders in a backup; "_documents" (the file store) starts with an underscore.
 const SAFE_NAME = /^[A-Za-z0-9_][A-Za-z0-9._ ()-]{0,127}$/;
 
-/** Copies a backup folder from the share into dest (regular files only). */
-export async function fetchShareBackup(t: ShareTarget, workDir: string, name: string, dest: string): Promise<void> {
+/** Copies a backup folder from the export into dest (regular files only). */
+export async function fetchShareBackup(t: ShareTarget, _workDir: string, name: string, dest: string): Promise<void> {
 	if (!FOLDER_RE.test(name)) throw new Error(`${name} is not a backup folder`);
 	await fsp.rm(dest, { recursive: true, force: true });
 	await fsp.mkdir(dest, { recursive: true, mode: 0o700 });
-	if (t.mode === "folder") {
-		const src = path.join(t.path, name);
-		const st = await fsp.lstat(src).catch(() => null);
-		if (!st?.isDirectory()) throw new Error(`${name} is no longer in ${t.path}`);
-		for (const f of await listTree(src)) {
-			if (!(await fsp.lstat(f.full)).isFile()) continue;
-			await fsp.mkdir(path.dirname(path.join(dest, f.rel)), { recursive: true, mode: 0o700 });
-			await fsp.copyFile(f.full, path.join(dest, f.rel));
-		}
-		return;
-	}
-	if (t.mode === "nfs") return fetchNfsBackup(t, name, dest);
-	await smbclient(t, workDir, [`cd "${t.directory ? `${t.directory}/` : ""}${name}"`, `lcd "${dest}"`, "recurse ON", "prompt OFF", "mget *"]);
-}
-
-interface DriveFile {
-	id: string;
-	name: string;
-	mimeType?: string;
-	size?: string;
-}
-
-async function driveChildren(ep: GoogleEndpoints, token: string, parent: string): Promise<DriveFile[]> {
-	const q = encodeURIComponent(`'${parent}' in parents and trashed = false`);
-	const out: DriveFile[] = [];
-	let page = "";
-	do {
-		const r = (await driveJson(ep, token, "GET", `/drive/v3/files?q=${q}&pageSize=1000&fields=nextPageToken,files(id,name,mimeType,size)${page ? `&pageToken=${encodeURIComponent(page)}` : ""}`)) as {
-			files?: DriveFile[];
-			nextPageToken?: string;
-		};
-		out.push(...(r.files ?? []));
-		page = r.nextPageToken ?? "";
-	} while (page);
-	return out;
-}
-
-const DRIVE_FOLDER = "application/vnd.google-apps.folder";
-
-/** The newest backup folders (books and settings) on Google Drive. */
-export async function listDriveBackups(g: GoogleTarget, ep: GoogleEndpoints, limit = 10): Promise<BackupEntry[]> {
-	if (!g.refresh_token || !g.folder_id) return [];
-	const token = await accessToken(g, ep);
-	const folders = (await driveChildren(ep, token, g.folder_id)).filter((f) => FOLDER_RE.test(f.name));
-	return newestFirst(folders.map((f) => ({ name: f.name, size_bytes: 0, modified_at: new Date(folderTime(f.name)!).toISOString() }))).slice(0, limit);
-}
-
-/** Downloads a backup folder from Google Drive into dest. */
-export async function fetchDriveBackup(g: GoogleTarget, ep: GoogleEndpoints, name: string, dest: string): Promise<void> {
-	if (!FOLDER_RE.test(name)) throw new Error(`${name} is not a backup folder`);
-	if (!g.refresh_token || !g.folder_id) throw new Error("Google Drive is not connected");
-	const token = await accessToken(g, ep);
-	const top = (await driveChildren(ep, token, g.folder_id)).find((f) => f.name === name);
-	if (!top) throw new Error(`${name} is no longer on Google Drive`);
-	await fsp.rm(dest, { recursive: true, force: true });
-	const walk = async (id: string, dir: string, depth: number): Promise<void> => {
-		await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
-		for (const f of await driveChildren(ep, token, id)) {
-			if (!SAFE_NAME.test(f.name)) continue;
-			if (f.mimeType === DRIVE_FOLDER) {
-				if (depth < 10) await walk(f.id, path.join(dir, f.name), depth + 1);
-				continue;
-			}
-			const res = await fetch(`${ep.api}/drive/v3/files/${encodeURIComponent(f.id)}?alt=media`, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(30 * 60_000) });
-			if (!res.ok || !res.body) throw new Error(`download of ${f.name} from Google Drive failed (${res.status})`);
-			await pipeline(Readable.fromWeb(res.body as import("node:stream/web").ReadableStream), createWriteStream(path.join(dir, f.name), { mode: 0o600 }));
-		}
-	};
-	await walk(top.id, dest, 0);
+	return fetchNfsBackup(t, name, dest);
 }
 
 /** Checks a dump file is a readable pg_dump archive. */
@@ -660,118 +400,6 @@ function foldersOf(items: BackupItem[]): string[] {
 	return [...dirs].sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
 }
 
-/** Puts a backup folder on the share and removes backups older than keep_days. */
-async function copyToShare(folder: string, items: BackupItem[], t: ShareTarget, now: number, workDir: string): Promise<string> {
-	if (t.mode === "folder") return copyToFolder(folder, items, t, now);
-	if (t.mode === "nfs") return copyToNfs(folder, items, t, now);
-	// The file names become part of smbclient's commands. Ledger only ever stores names that are
-	// safe there, but a restored backup's files/ could carry others (a quote, a semicolon): those
-	// are left out rather than given the chance to add commands of their own.
-	const unsafe = items.filter((it) => !it.rel.split("/").every((p) => SAFE_NAME.test(p)) || /[";\\]|[\u0000-\u001f]/.test(it.src));
-	if (unsafe.length) {
-		log.warn("backup: files with unusable names were not copied to the share", { count: unsafe.length, first: unsafe[0]!.rel.slice(0, 200) });
-		items = items.filter((it) => !unsafe.includes(it));
-	}
-	const cd = await smbEnterDir(t, workDir);
-	// Upload into a temporary folder, then rename it, so a half-written backup never looks complete.
-	const tmp = `.${folder}.tmp`;
-	await smbclient(t, workDir, [...cd, `deltree "${tmp}"`, `deltree "${folder}"`], { ignoreErrors: true });
-	const win = (rel: string) => rel.replaceAll("/", "\\");
-	const steps = [`mkdir "${tmp}"`, ...foldersOf(items).map((d) => `mkdir "${tmp}\\${win(d)}"`), ...items.map((it) => `put "${it.src}" "${tmp}\\${win(it.rel)}"`)];
-	// In batches, so a backup with many stored files doesn't make one enormous command line.
-	for (let k = 0; k < steps.length; k += 200) await smbclient(t, workDir, [...cd, ...steps.slice(k, k + 200)]);
-	await smbclient(t, workDir, [...cd, `rename "${tmp}" "${folder}"`]);
-	// Old backups: folders by the time in their name, and files from before 0.13.1.
-	const listing = await smbclient(t, workDir, [...cd, "ls"]);
-	const oldDirs: string[] = [];
-	const oldFiles: string[] = [];
-	for (const line of listing.split("\n")) {
-		const e = parseSmbLs(line);
-		if (!e || e.name === folder) continue;
-		const at = e.dir ? folderTime(e.name) : DUMP_RE.test(e.name) ? dumpTime(e.name) : null;
-		if (at !== null && now - at > t.keep_days * 86_400_000) (e.dir ? oldDirs : oldFiles).push(e.name);
-	}
-	if (oldDirs.length + oldFiles.length > 0) await smbclient(t, workDir, [...cd, ...oldDirs.map((d) => `deltree "${d}"`), ...oldFiles.map((f) => `del "${f}"`)]);
-	const gone = oldDirs.filter(isBackupFolder).length;
-	return `Saved ${folder} to ${shareLabel(t)}${gone ? `; removed ${gone} older than ${t.keep_days} days` : ""}.`;
-}
-
-// A directory mounted into the container.
-
-/** Checks the directory exists and is writable; reports free space. */
-async function testFolder(p: string): Promise<{ ok: boolean; message: string; free_bytes: number | null }> {
-	const err = new ValidationError();
-	const dir = checkSharePath(p, err, "path");
-	err.throwIfAny();
-	const parent = path.dirname(dir);
-	const info = await fsp.stat(dir).catch(() => null);
-	if (!info) {
-		const pinfo = await fsp.stat(parent).catch(() => null);
-		if (!pinfo) return { ok: false, message: `${parent} does not exist. Is the share mounted into the container?`, free_bytes: null };
-	} else if (!info.isDirectory()) {
-		return { ok: false, message: `${dir} is not a directory`, free_bytes: null };
-	}
-	try {
-		await fsp.mkdir(dir, { recursive: true });
-		const probe = path.join(dir, `.ledger-write-test-${process.pid}`);
-		await fsp.writeFile(probe, "ok");
-		await fsp.rm(probe);
-	} catch (e) {
-		return { ok: false, message: `Can't write to ${dir}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}. Check the share's permissions for the container's ledger user.`, free_bytes: null };
-	}
-	const fs = await fsp.statfs(dir).catch(() => null);
-	const free = fs ? fs.bavail * fs.bsize : null;
-	return { ok: true, message: `${dir} is writable${free !== null ? `; ${(free / 1024 ** 3).toFixed(1)} GiB free` : ""}.`, free_bytes: free };
-}
-
-async function listFolderDumps(dir: string, limit = 10): Promise<BackupEntry[]> {
-	const names = await fsp.readdir(dir).catch(() => [] as string[]);
-	const out: BackupEntry[] = [];
-	for (const n of names) {
-		const st = await fsp.stat(path.join(dir, n)).catch(() => null);
-		if (!st) continue;
-		if (st.isDirectory() && FOLDER_RE.test(n)) {
-			let size = 0;
-			for (const f of await fsp.readdir(path.join(dir, n)).catch(() => [] as string[])) size += (await fsp.stat(path.join(dir, n, f)).catch(() => null))?.size ?? 0;
-			out.push({ name: n, size_bytes: size, modified_at: st.mtime.toISOString() });
-		} else if (st.isFile() && DUMP_RE.test(n) && n.endsWith(".dump")) {
-			out.push({ name: n, size_bytes: st.size, modified_at: st.mtime.toISOString() });
-		}
-	}
-	return newestFirst(out).slice(0, limit);
-}
-
-async function copyToFolder(folder: string, items: BackupItem[], t: ShareTarget, now: number): Promise<string> {
-	await fsp.mkdir(t.path, { recursive: true });
-	const tmp = path.join(t.path, `.${folder}.tmp`);
-	try {
-		await fsp.rm(tmp, { recursive: true, force: true });
-		for (const it of items) {
-			await fsp.mkdir(path.dirname(path.join(tmp, it.rel)), { recursive: true });
-			await fsp.copyFile(it.src, path.join(tmp, it.rel));
-		}
-		// A backup started in the same second (by hand, twice) replaces the first.
-		await fsp.rm(path.join(t.path, folder), { recursive: true, force: true });
-		await fsp.rename(tmp, path.join(t.path, folder));
-	} catch (e) {
-		await fsp.rm(tmp, { recursive: true, force: true });
-		throw e;
-	}
-	let removed = 0;
-	for (const n of await fsp.readdir(t.path)) {
-		if (n === folder) continue;
-		const isFolder = FOLDER_RE.test(n);
-		if (!isFolder && !DUMP_RE.test(n)) continue;
-		const st = await fsp.stat(path.join(t.path, n)).catch(() => null);
-		const at = isFolder ? folderTime(n) : st?.mtimeMs ?? null;
-		if (st && at !== null && now - at > t.keep_days * 86_400_000) {
-			await fsp.rm(path.join(t.path, n), { recursive: true, force: true });
-			if (isBackupFolder(n)) removed++;
-		}
-	}
-	return `Saved ${folder} to ${t.path}${removed ? `; removed ${removed} older than ${t.keep_days} days` : ""}.`;
-}
-
 // An NFS export, through Ledger's own NFSv4.2 client.
 
 /**
@@ -781,8 +409,9 @@ async function copyToFolder(folder: string, items: BackupItem[], t: ShareTarget,
  * organization's admin could reach another's backups on the same export.
  */
 export function nfsPlaceChanged(next: ShareTarget, cur: ShareTarget): boolean {
-	if (next.mode !== "nfs") return false;
-	return cur.mode !== "nfs" || (["server", "share", "directory", "uid", "gid"] as const).some((k) => next[k] !== cur[k]);
+	// Turning backups off, or clearing the export, is no new place to write to.
+	if (!next.enabled && !next.server && !next.share) return false;
+	return (["server", "share", "directory", "uid", "gid"] as const).some((k) => next[k] !== cur[k]);
 }
 
 const nfsTarget = (t: ShareTarget) => ({ server: t.server, export: t.share, uid: t.uid ?? 990, gid: t.gid ?? 990 });
@@ -893,213 +522,6 @@ async function copyToNfs(folder: string, items: BackupItem[], t: ShareTarget, no
 }
 
 // ---------------------------------------------------------------------------
-// Google Drive (OAuth device flow, drive.file scope)
-// ---------------------------------------------------------------------------
-
-export interface GoogleEndpoints {
-	/** https://oauth2.googleapis.com */
-	oauth: string;
-	/** https://www.googleapis.com */
-	api: string;
-}
-
-export function googleEndpoints(): GoogleEndpoints {
-	return {
-		oauth: process.env.GOOGLE_OAUTH_BASE || "https://oauth2.googleapis.com",
-		api: process.env.GOOGLE_API_BASE || "https://www.googleapis.com",
-	};
-}
-
-/** Only files Ledger creates are visible to it: it can't read anything else in the Drive. */
-const SCOPE = "https://www.googleapis.com/auth/drive.file";
-const FOLDER_NAME = "Ledger backups";
-
-async function postForm(url: string, form: Record<string, string>): Promise<{ status: number; body: Record<string, unknown> }> {
-	const res = await fetch(url, {
-		method: "POST",
-		headers: { "Content-Type": "application/x-www-form-urlencoded" },
-		body: new URLSearchParams(form),
-		signal: AbortSignal.timeout(20_000),
-	});
-	const body = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-	return { status: res.status, body };
-}
-
-function googleError(body: Record<string, unknown>, fallback: string): string {
-	const e = body.error;
-	if (typeof e === "string") return `${e}${typeof body.error_description === "string" ? `: ${body.error_description}` : ""}`;
-	if (e && typeof e === "object" && typeof (e as { message?: unknown }).message === "string") return (e as { message: string }).message;
-	return fallback;
-}
-
-export interface DeviceCode {
-	device_code: string;
-	user_code: string;
-	verification_url: string;
-	expires_at: number;
-	interval: number;
-}
-
-/** Step 1 of connecting: Google gives a code for the user to enter at google.com/device. */
-export async function startDeviceFlow(g: GoogleTarget, ep: GoogleEndpoints): Promise<DeviceCode> {
-	if (!g.client_id || !g.client_secret) throw new ConflictError("save the OAuth client ID and secret first");
-	const r = await postForm(`${ep.oauth}/device/code`, { client_id: g.client_id, scope: SCOPE });
-	if (r.status !== 200 || typeof r.body.device_code !== "string") {
-		throw new ConflictError(`Google refused: ${googleError(r.body, `HTTP ${r.status}`)}. The OAuth client must be of type "TVs and Limited Input devices".`);
-	}
-	return {
-		device_code: r.body.device_code,
-		user_code: String(r.body.user_code),
-		verification_url: String(r.body.verification_url ?? r.body.verification_uri ?? "https://www.google.com/device"),
-		expires_at: Date.now() + Number(r.body.expires_in ?? 1800) * 1000,
-		interval: Math.max(Number(r.body.interval ?? 5), 1),
-	};
-}
-
-/**
- * Step 2: asks whether the user has approved yet. On approval, creates the
- * backup folder and returns the completed settings.
- */
-export async function pollDeviceFlow(
-	g: GoogleTarget,
-	code: DeviceCode,
-	ep: GoogleEndpoints,
-	/** The Drive folder to create (each organization has its own). */
-	folderName = FOLDER_NAME,
-): Promise<{ state: "pending" | "denied" | "expired" } | { state: "connected"; google: GoogleTarget }> {
-	if (Date.now() > code.expires_at) return { state: "expired" };
-	const r = await postForm(`${ep.oauth}/token`, {
-		client_id: g.client_id,
-		client_secret: g.client_secret,
-		device_code: code.device_code,
-		grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-	});
-	if (r.status !== 200) {
-		const e = r.body.error;
-		if (e === "authorization_pending" || e === "slow_down") return { state: "pending" };
-		if (e === "access_denied") return { state: "denied" };
-		if (e === "expired_token") return { state: "expired" };
-		throw new ConflictError(`Google refused: ${googleError(r.body, `HTTP ${r.status}`)}`);
-	}
-	const access = String(r.body.access_token);
-	const refresh = typeof r.body.refresh_token === "string" ? r.body.refresh_token : "";
-	if (!refresh) throw new ConflictError("Google did not return a refresh token; remove Ledger's access at myaccount.google.com/permissions and connect again");
-	const folder = await driveJson(ep, access, "POST", "/drive/v3/files?fields=id", { name: folderName.slice(0, 120), mimeType: "application/vnd.google-apps.folder" });
-	const about = await driveJson(ep, access, "GET", "/drive/v3/about?fields=user(emailAddress)").catch(() => ({}));
-	const account = String((about as { user?: { emailAddress?: string } }).user?.emailAddress ?? "");
-	return { state: "connected", google: { ...g, refresh_token: refresh, folder_id: String((folder as { id: string }).id), account } };
-}
-
-async function accessToken(g: GoogleTarget, ep: GoogleEndpoints): Promise<string> {
-	const r = await postForm(`${ep.oauth}/token`, {
-		client_id: g.client_id,
-		client_secret: g.client_secret,
-		refresh_token: g.refresh_token,
-		grant_type: "refresh_token",
-	});
-	if (r.status !== 200 || typeof r.body.access_token !== "string") {
-		const why = googleError(r.body, `HTTP ${r.status}`);
-		throw new Error(
-			r.body.error === "invalid_grant"
-				? `Google access was revoked or expired (${why}); connect again under Settings → Backups. If this happens weekly, publish the OAuth app (see the setup steps).`
-				: `couldn't sign in to Google: ${why}`,
-		);
-	}
-	return r.body.access_token;
-}
-
-async function driveJson(ep: GoogleEndpoints, token: string, method: string, p: string, body?: unknown): Promise<unknown> {
-	const res = await fetch(ep.api + p, {
-		method,
-		headers: { Authorization: `Bearer ${token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
-		body: body ? JSON.stringify(body) : undefined,
-		signal: AbortSignal.timeout(30_000),
-	});
-	if (res.status === 204) return {};
-	const j = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-	if (!res.ok) throw new Error(`Google Drive answered ${res.status}: ${googleError(j, res.statusText)}`);
-	return j;
-}
-
-/** Revokes Ledger's access (best effort) when disconnecting. */
-export async function revokeGoogle(g: GoogleTarget, ep: GoogleEndpoints): Promise<void> {
-	if (!g.refresh_token) return;
-	await postForm(`${ep.oauth}/revoke`, { token: g.refresh_token }).catch(() => undefined);
-}
-
-/** Uploads one file into a Drive folder (resumable upload, one PUT). */
-async function uploadFileToDrive(file: string, parent: string, token: string, ep: GoogleEndpoints, name = path.basename(file)): Promise<void> {
-	const size = (await fsp.stat(file)).size;
-	const start = await fetch(`${ep.api}/upload/drive/v3/files?uploadType=resumable&fields=id`, {
-		method: "POST",
-		headers: {
-			Authorization: `Bearer ${token}`,
-			"Content-Type": "application/json; charset=UTF-8",
-			"X-Upload-Content-Type": name.endsWith(".csv") ? "text/csv" : "application/octet-stream",
-			"X-Upload-Content-Length": String(size),
-		},
-		body: JSON.stringify({ name, parents: [parent], description: name.endsWith(".dump") ? "Ledger database backup (pg_dump custom format)" : "Ledger backup, CSV copy" }),
-		signal: AbortSignal.timeout(30_000),
-	});
-	const session = start.headers.get("location");
-	if (!start.ok || !session) {
-		const j = (await start.json().catch(() => ({}))) as Record<string, unknown>;
-		throw new Error(
-			start.status === 404 ? `the backups folder is gone from Google Drive; connect again to recreate it` : `Google Drive answered ${start.status}: ${googleError(j, start.statusText)}`,
-		);
-	}
-	const put = await fetch(session, {
-		method: "PUT",
-		headers: { Authorization: `Bearer ${token}`, "Content-Length": String(size), "Content-Type": "application/octet-stream" },
-		body: Readable.toWeb(createReadStream(file)) as ReadableStream,
-		duplex: "half",
-		signal: AbortSignal.timeout(30 * 60_000),
-	} as RequestInit);
-	if (!put.ok) {
-		const j = (await put.json().catch(() => ({}))) as Record<string, unknown>;
-		throw new Error(`upload of ${name} failed (${put.status}): ${googleError(j, put.statusText)}`);
-	}
-}
-
-/** Uploads a backup folder as a subfolder of "Ledger backups"; keeps the newest keep_count backups. */
-async function uploadToDrive(folder: string, items: BackupItem[], g: GoogleTarget, ep: GoogleEndpoints): Promise<string> {
-	if (!g.refresh_token || !g.folder_id) throw new Error("Google Drive is not connected; connect it under Settings → Backups");
-	const token = await accessToken(g, ep);
-	const created = (await driveJson(ep, token, "POST", "/drive/v3/files?fields=id", {
-		name: folder,
-		mimeType: "application/vnd.google-apps.folder",
-		parents: [g.folder_id],
-	}).catch((e: Error) => {
-		throw new Error(/404/.test(e.message) ? `the backups folder is gone from Google Drive; connect again to recreate it` : e.message);
-	})) as { id: string };
-	try {
-		const ids = new Map<string, string>([["", created.id]]);
-		for (const d of foldersOf(items)) {
-			const parent = ids.get(d.split("/").slice(0, -1).join("/"))!;
-			const sub = (await driveJson(ep, token, "POST", "/drive/v3/files?fields=id", { name: d.split("/").at(-1), mimeType: "application/vnd.google-apps.folder", parents: [parent] })) as { id: string };
-			ids.set(d, sub.id);
-		}
-		for (const it of items) await uploadFileToDrive(it.src, ids.get(it.rel.split("/").slice(0, -1).join("/"))!, token, ep, it.rel.split("/").at(-1)!);
-	} catch (e) {
-		// Leave no half-uploaded backup behind.
-		await driveJson(ep, token, "DELETE", `/drive/v3/files/${encodeURIComponent(created.id)}`).catch(() => {});
-		throw e;
-	}
-	// Keep the newest keep_count backup folders (deleting a folder deletes what's in it);
-	// files from before 0.13.1 go once they're older than the oldest folder kept.
-	const q = encodeURIComponent(`'${g.folder_id}' in parents and trashed = false`);
-	const list = (await driveJson(ep, token, "GET", `/drive/v3/files?q=${q}&pageSize=1000&fields=files(id,name)`)) as { files?: { id: string; name: string }[] };
-	// (Books and settings are counted separately: each kind keeps its newest keep_count.)
-	const sameKind = isSettingsFolder(folder) ? isSettingsFolder : isBackupFolder;
-	const folders = (list.files ?? []).filter((f) => sameKind(f.name)).sort((a, b) => folderTime(b.name)! - folderTime(a.name)!);
-	const old = folders.slice(g.keep_count);
-	const oldestKept = folders.length >= g.keep_count ? folderTime(folders[Math.min(g.keep_count, folders.length) - 1]!.name)! : null;
-	const legacy = oldestKept === null || isSettingsFolder(folder) ? [] : (list.files ?? []).filter((f) => DUMP_RE.test(f.name) && (dumpTime(f.name) ?? Infinity) < oldestKept);
-	for (const f of [...old, ...legacy]) await driveJson(ep, token, "DELETE", `/drive/v3/files/${encodeURIComponent(f.id)}`);
-	return `Uploaded ${folder} to Google Drive (${g.account || "connected account"})${old.length ? `; removed ${old.length} older` : ""}.`;
-}
-
-// ---------------------------------------------------------------------------
 // Running a backup
 // ---------------------------------------------------------------------------
 
@@ -1180,19 +602,6 @@ export async function writeCsvCopies(databaseUrl: string, dir: string, prefix: s
 	}
 }
 
-/** Runs a command and returns its output (stdout and stderr together); rejects on a non-zero exit or after 10 minutes. */
-function runCapture(cmd: string, args: string[]): Promise<string> {
-	return new Promise((resolve, reject) => {
-		const p = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"], timeout: 600_000 });
-		let out = "";
-		const add = (d: Buffer) => (out = (out + d.toString()).slice(-200_000));
-		p.stdout.on("data", add);
-		p.stderr.on("data", add);
-		p.on("error", reject);
-		p.on("exit", (code) => (code === 0 ? resolve(out) : reject(new Error(`${cmd} failed (${code}): ${out.trim().split("\n").slice(-2).join(" / ")}`))));
-	});
-}
-
 function run(cmd: string, args: string[]): Promise<void> {
 	return new Promise((resolve, reject) => {
 		const p = spawn(cmd, args, { stdio: ["ignore", "ignore", "pipe"] });
@@ -1211,7 +620,7 @@ export interface OrgSettingsFile {
 	/** Each module's saved settings (module id → values). */
 	modules: Record<string, Record<string, unknown>>;
 	/** The backup schedule and what is kept (destinations and their passwords are not in the file). */
-	backup: { schedule: BackupSchedule; include_csv: boolean; share_keep_days: number; google_keep_count: number };
+	backup: { schedule: BackupSchedule; include_csv: boolean; share_keep_days: number; google_keep_count?: number };
 }
 
 async function orgSettings(db: pg.Client, config: BackupConfig, at: number): Promise<OrgSettingsFile> {
@@ -1222,7 +631,7 @@ async function orgSettings(db: pg.Client, config: BackupConfig, at: number): Pro
 		made_at: new Date(at).toISOString(),
 		organization: org.rows[0]?.name ?? "",
 		modules: Object.fromEntries(mods.rows.map((r) => [r.module_id, r.values])),
-		backup: { schedule: config.schedule, include_csv: config.include_csv, share_keep_days: config.share.keep_days, google_keep_count: config.google.keep_count },
+		backup: { schedule: config.schedule, include_csv: config.include_csv, share_keep_days: config.share.keep_days },
 	};
 }
 
@@ -1237,7 +646,6 @@ export interface BackupOptions {
 	orgName?: string;
 	trigger: "manual" | "scheduled";
 	now?: () => number;
-	google?: GoogleEndpoints;
 	/** Installed modules, to name their CSV copies (default: /var/lib/ledger/modules). */
 	modulesDir?: string;
 	/** The organization's files directory (CSV_DIR, or .orgs/<database> in it), where modules keep their files (ctx.storage). */
@@ -1293,11 +701,11 @@ export async function runBackup(o: BackupOptions): Promise<BackupOutcome> {
 		};
 		await writeStatus(o.dir, status);
 
-		const targets = [config.share.enabled && "share", config.google.enabled && "google"].filter(Boolean) as ("share" | "google")[];
+		const targets = config.share.enabled ? (["share"] as const) : [];
 		const workDir = path.join(o.dir, "tmp");
 		const localDir = path.join(workDir, name);
 		try {
-			if (targets.length === 0) throw new Error("no backup destination is turned on; choose a network share or Google Drive under Settings → Backups");
+			if (targets.length === 0) throw new Error(BACKUPS_OFF);
 			await fsp.mkdir(localDir, { recursive: true, mode: 0o700 });
 			// This organization's database only: every organization backs up by its own settings.
 			const dumps = [{ file: path.join(localDir, "ledger.dump"), prefix: "", url: o.databaseUrl }];
@@ -1333,9 +741,8 @@ export async function runBackup(o: BackupOptions): Promise<BackupOutcome> {
 			const settingsItems: BackupItem[] = [{ src: path.join(settingsDir, SETTINGS_FILE), rel: SETTINGS_FILE }];
 			for (const t of targets) {
 				try {
-					const messages = [t === "share" ? await copyToShare(name, items, config.share, now(), workDir) : await uploadToDrive(name, items, config.google, o.google ?? googleEndpoints())];
-					if (t === "share") await copyToShare(settingsName, settingsItems, config.share, now(), workDir);
-					else await uploadToDrive(settingsName, settingsItems, config.google, o.google ?? googleEndpoints());
+					const messages = [await copyToNfs(name, items, config.share, now())];
+					await copyToNfs(settingsName, settingsItems, config.share, now());
 					messages.push(`Settings saved beside it as ${settingsName}.`);
 					const parts = ["the database dump"];
 					if (csvs.length) parts.push(`${csvs.length} CSV ${csvs.length === 1 ? "copy" : "copies"} (general ledger${csvs.length > dumps.length ? " and modules" : ""})`);
@@ -1349,7 +756,7 @@ export async function runBackup(o: BackupOptions): Promise<BackupOutcome> {
 			}
 			const okCount = status.results.filter((r) => r.ok).length;
 			status.state = okCount === targets.length ? "ok" : okCount > 0 ? "warning" : "error";
-			const label = (t: string) => (t === "share" ? "the network share" : "Google Drive");
+			const label = (_t: string) => "the NFS export";
 			status.message =
 				status.state === "ok"
 					? `Backed up to ${status.results.map((r) => label(r.target)).join(" and ")}.`
@@ -1376,6 +783,7 @@ export async function runBackup(o: BackupOptions): Promise<BackupOutcome> {
 		// Tell the dashboard about problems; a success clears the old warning.
 		try {
 			if (status.state === "ok") await closeLedgerNotice(client, "backup");
+			else if (status.message === BACKUPS_OFF) await noticeBackupsOff(client);
 			else {
 				await postLedgerNotice(client, {
 					key: "backup",
@@ -1394,6 +802,57 @@ export async function runBackup(o: BackupOptions): Promise<BackupOutcome> {
 	}
 }
 
+/** What every place says while no NFS export is set. */
+export const BACKUPS_OFF = "Backups are off until an NFS export is set under Settings → Backups.";
+
+/**
+ * Tells an organization's dashboard that its backups are off, unless it
+ * already says so: an open notice is left alone, and one an admin closed stays
+ * closed for a week.
+ */
+export async function noticeBackupsOff(db: pg.Client): Promise<void> {
+	const r = await db
+		.query<{ open: boolean; recent: boolean; body: string; title: string }>(
+			`SELECT closed_at IS NULL AS open, closed_at > now() - interval '7 days' AS recent, body, title
+			   FROM dashboard_items WHERE source = 'ledger' AND kind = 'notification' AND key = 'backup'`,
+		)
+		.catch(() => ({ rows: [] as { open: boolean; recent: boolean; body: string; title: string }[] }));
+	const row = r.rows[0];
+	if (row && row.title === "Backups are off" && row.body === BACKUPS_OFF && (row.open || row.recent)) return;
+	await postLedgerNotice(db, { key: "backup", title: "Backups are off", body: BACKUPS_OFF, level: "warning", link: "/settings/backups" });
+}
+
+/** How many local copies are kept per organization. */
+const LOCAL_KEEP = 2;
+
+/**
+ * With no NFS export, `ledger backup run` (and so the updater, before it
+ * installs a release, and a restore, before it replaces the books) keeps a
+ * copy of the database on the server instead: <dir>/local/<folder name>.dump,
+ * the newest two. A way back from a bad update, not a backup: it is on the
+ * same disk as the books.
+ */
+export async function localCopy(dir: string, databaseUrl: string, now = Date.now(), tz = "UTC", dump?: (file: string, databaseUrl: string) => Promise<void>): Promise<string> {
+	const local = path.join(dir, "local");
+	await fsp.mkdir(local, { recursive: true, mode: 0o700 });
+	const name = `${backupFolderName(now, tz)}.dump`;
+	const tmp = path.join(local, `.${name}.tmp`);
+	try {
+		await (dump ?? ((f, url) => run("pg_dump", ["--format=custom", "--compress=6", "--no-owner", "--no-privileges", `--file=${f}`, url])))(tmp, databaseUrl);
+		if (!dump) await run("pg_restore", ["--list", tmp]);
+		await fsp.rename(tmp, path.join(local, name));
+	} catch (e) {
+		await fsp.rm(tmp, { force: true });
+		throw e;
+	}
+	const old = (await fsp.readdir(local))
+		.filter((n) => n.endsWith(".dump") && folderTime(n.slice(0, -5)) !== null)
+		.sort((a, b) => folderTime(b.slice(0, -5))! - folderTime(a.slice(0, -5))!)
+		.slice(LOCAL_KEEP);
+	for (const n of old) await fsp.rm(path.join(local, n), { force: true });
+	return path.join(local, name);
+}
+
 /** Schedule info for the settings page. */
 export function nextBackupTime(c: BackupConfig, now = Date.now()): string | null {
 	const t = nextScheduledTime(c.schedule, now);
@@ -1405,7 +864,8 @@ export function nextBackupTime(c: BackupConfig, now = Date.now()): string | null
 // ---------------------------------------------------------------------------
 
 export const BACKUP_USAGE = `usage:
-  ledger backup run            back up every organization now, each to the destinations its admins set in the app
+  ledger backup run            back up every organization now, each to the NFS export its admins set in the app
+                               (one with none gets a local copy on the server instead)
   ledger backup run --if-due   only the organizations whose schedule says so (ledger-backup.timer)`;
 
 export async function runBackupCommand(args: string[]): Promise<void> {
@@ -1431,14 +891,24 @@ export async function runBackupCommand(args: string[]): Promise<void> {
 	for (const org of orgs) {
 		try {
 			const config = await readOrgConfig(base, org.db);
-			// An organization that has turned its backups off doesn't hold up the others (or an update).
-			if (org.db && !config.share.enabled && !config.google.enabled) {
-				if (!ifDue) process.stdout.write(`${org.name}: skipped, no backup destination is turned on\n`);
+			const url = org.db ? withDatabase(databaseUrl, org.db) : databaseUrl;
+			if (!config.share.enabled) {
+				// No NFS export: say so on the dashboard; asked by hand (or by the updater), keep a local copy.
+				const db = new pg.Client({ connectionString: url, connectionTimeoutMillis: 10_000 });
+				await db.connect();
+				try {
+					await noticeBackupsOff(db);
+				} finally {
+					await db.end().catch(() => undefined);
+				}
+				if (ifDue) continue;
+				const file = await localCopy(orgBackupDir(base, org.db), url, Date.now(), config.schedule.timezone);
+				process.stdout.write(`${org.name}: ${BACKUPS_OFF} Kept a local copy instead: ${file}\n`);
 				continue;
 			}
 			const out = await runBackup({
 				dir: orgBackupDir(base, org.db),
-				databaseUrl: org.db ? withDatabase(databaseUrl, org.db) : databaseUrl,
+				databaseUrl: url,
 				config,
 				csvDir: org.db ? path.join(csvDir, ".orgs", org.db) : csvDir,
 				orgName: org.name,

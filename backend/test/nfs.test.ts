@@ -27,13 +27,13 @@ async function setup(t: import("node:test").TestContext, minor?: number, secure?
 		await srv.close();
 		await rm(root, { recursive: true, force: true });
 	});
-	const share: ShareTarget = { ...defaultConfig().share, mode: "nfs", server: "127.0.0.1", share: "/mnt/tank/backups", directory: "ledger/nightly", uid: 3000, gid: 3001 };
+	const share: ShareTarget = { ...defaultConfig().share, server: "127.0.0.1", share: "/mnt/tank/backups", directory: "ledger/nightly", uid: 3000, gid: 3001 };
 	return { root, exp, work, srv, share };
 }
 
 test("NFS: settings are checked", () => {
 	const cur = defaultConfig().share;
-	const good = { mode: "nfs", server: "truenas.local", share: "/mnt/tank/backups/", directory: "ledger", uid: 1000, gid: 1000 };
+	const good = { server: "truenas.local", share: "/mnt/tank/backups/", directory: "ledger", uid: 1000, gid: 1000 };
 	const err = new ValidationError();
 	const s = checkShare({ enabled: true, keep_days: 7, ...good }, cur, err);
 	err.throwIfAny();
@@ -46,7 +46,7 @@ test("NFS: settings are checked", () => {
 	}
 	// Without uid/gid the saved ones (or Ledger's own, 990) are kept.
 	const e2 = new ValidationError();
-	const kept = checkShare({ enabled: true, keep_days: 7, mode: "nfs", server: "nas", share: "/x" }, cur, e2);
+	const kept = checkShare({ enabled: true, keep_days: 7, server: "nas", share: "/x" }, cur, e2);
 	assert.equal(kept.uid, 990);
 	// Only another place on an NFS server counts as a change of place.
 	assert.equal(nfsPlaceChanged(s, s), false);

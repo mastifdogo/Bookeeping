@@ -401,7 +401,7 @@ fi
 
 # --- Packages ------------------------------------------------------------------
 log "installing packages"
-ct_sh "export DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 && apt-get update -q && apt-get install -y -q curl ca-certificates smbclient"
+ct_sh "export DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 && apt-get update -q && apt-get install -y -q curl ca-certificates"
 
 # --- Ledger --------------------------------------------------------------------
 push_release

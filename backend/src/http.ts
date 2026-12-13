@@ -74,7 +74,7 @@ import { amendEntryAmounts, changeEntryDate, createJournalEntry, editJournalEntr
 import { getBalanceSheet, getIncomeStatement } from "./reports.ts";
 import { CSV_FILENAME_RE, MAX_FILE_BYTES, exportGeneralLedger, listCsvFiles, openCsvFile, saveUploadedCsv } from "./files.ts";
 import { importJournalEntries } from "./import.ts";
-import { getDashboard, setItemClosed } from "./dashboard.ts";
+import { closeLedgerNotice, getDashboard, setItemClosed } from "./dashboard.ts";
 import { search } from "./search.ts";
 import { integrationsAvailable, requireIntegrations, writeIntegration } from "./integrations.ts";
 import { applyLlmChange, listModels, llmComplete, llmUsage, pickConnection, publicLlmConfig, readLlmConfig, type Provider } from "./llm.ts";
@@ -86,12 +86,11 @@ import { applyGmailChange, codeFromPaste, finishAuth, publicGmailConfig, readGma
 import { decodeDashboardLayout, decodeSidebar, getDashboardLayout, getSidebar, putDashboardLayout, putSidebar } from "./settings.ts";
 import {
 	applyConfigChange,
+	BACKUPS_OFF,
 	backupsInstalled,
-	fetchDriveBackup,
 	fetchShareBackup,
 	isBackupFolder,
 	isSettingsFolder,
-	listDriveBackups,
 	SETTINGS_FILE,
 	orgBackupDir,
 	readOrgConfig,
@@ -99,12 +98,9 @@ import {
 	checkShare,
 	nfsPlaceChanged,
 	nextBackupTime,
-	pollDeviceFlow,
 	publicConfig,
 	readBackupStatus,
-	revokeGoogle,
 	runBackup,
-	startDeviceFlow,
 	testShare,
 	writeConfig,
 } from "./backup.ts";
@@ -1446,18 +1442,11 @@ async function handleRestorable(c: Ctx): Promise<void> {
 	await requireBackups(c);
 	const b = await orgBackups(c);
 	const config = await b.config();
-	const backups: { source: "share" | "google"; name: string; size_bytes: number; modified_at: string }[] = [];
+	const backups: { source: "share"; name: string; size_bytes: number; modified_at: string }[] = [];
 	const problems: string[] = [];
 	if (config.share.enabled) {
 		const list = await listShareDumps(config.share, b.work, 30);
 		backups.push(...list.map((x) => ({ source: "share" as const, ...x })));
-	}
-	if (config.google.enabled) {
-		try {
-			backups.push(...(await listDriveBackups(config.google, c.app.backup.google, 30)).map((x) => ({ source: "google" as const, ...x })));
-		} catch (err) {
-			problems.push(`Google Drive: ${(err as Error).message}`);
-		}
 	}
 	// The books' backups and the settings' are separate lists.
 	writeJSON(c.res, 200, { backups: backups.filter((x) => isBackupFolder(x.name)), settings: backups.filter((x) => isSettingsFolder(x.name)), problems, confirm: RESTORE_CONFIRM });
@@ -1468,7 +1457,7 @@ async function handleRestoreSettings(c: Ctx): Promise<void> {
 	await requireBackups(c);
 	const body = (await readJSON(c, true)) as { source?: unknown; backup?: unknown };
 	const err = new ValidationError();
-	if (body.source !== "share" && body.source !== "google") err.add("source", "must be share or google");
+	if (body.source !== "share") err.add("source", "must be share");
 	if (typeof body.backup !== "string" || !isSettingsFolder(body.backup)) err.add("backup", "choose a settings backup");
 	err.throwIfAny();
 	const b = await orgBackups(c);
@@ -1476,8 +1465,7 @@ async function handleRestoreSettings(c: Ctx): Promise<void> {
 	const dest = pathMod.join(b.dir, "restore-settings");
 	let file;
 	try {
-		if (body.source === "google") await fetchDriveBackup(config.google, c.app.backup.google, body.backup as string, dest);
-		else await fetchShareBackup(config.share, b.work, body.backup as string, dest);
+		await fetchShareBackup(config.share, b.work, body.backup as string, dest);
 		file = await readSettingsFile(pathMod.join(dest, SETTINGS_FILE));
 	} catch (e) {
 		throw new ConflictError(`the settings were not restored: ${(e as Error).message}`);
@@ -1503,8 +1491,7 @@ async function handleRestoreSettings(c: Ctx): Promise<void> {
 			const next = applyConfigChange(config, {
 				schedule: bk.schedule,
 				include_csv: bk.include_csv,
-				share: { ...config.share, password: null, keep_days: bk.share_keep_days },
-				google: { enabled: config.google.enabled, client_id: config.google.client_id, keep_count: bk.google_keep_count },
+				share: { ...config.share, keep_days: bk.share_keep_days },
 			});
 			await writeConfig(b.dir, next);
 		} catch (e) {
@@ -1520,7 +1507,7 @@ async function handleRestore(c: Ctx): Promise<void> {
 	if (uploaded) requireDumpAdmin(c);
 	await requireBackups(c);
 	const err = new ValidationError();
-	if (body.source !== "share" && body.source !== "google" && !uploaded) err.add("source", "must be share, google or upload");
+	if (body.source !== "share" && !uploaded) err.add("source", "must be share or upload");
 	if (!uploaded && (typeof body.backup !== "string" || !isBackupFolder(body.backup))) err.add("backup", "choose a backup");
 	if (body.confirm !== RESTORE_CONFIRM) err.add("confirm", `type ${RESTORE_CONFIRM} to confirm`);
 	err.throwIfAny();
@@ -1535,8 +1522,7 @@ async function handleRestore(c: Ctx): Promise<void> {
 		configDir: c.app.update.config,
 		databaseUrl: b.databaseUrl,
 		csvDir: await filesDir(c.app),
-		google: c.app.backup.google,
-		source: body.source as "share" | "google" | "upload",
+		source: body.source as "share" | "upload",
 		backup: uploaded ? UPLOAD_NAME : (body.backup as string),
 		requestedBy: c.user!.username,
 	}).finally(() => {
@@ -1616,7 +1602,7 @@ async function backupsInfo(c: Ctx) {
 		restore: await restoreInfo(c),
 		/** A dump file uploaded for a restore, ready to use. */
 		upload: await readUpload(b.dir),
-		/** Whether this user may point the backups at another mounted folder (server admins only). */
+		/** Whether this user may choose the NFS export (server admins only: NFS has no password). */
 		can_change_folder: c.user!.server_admin === true,
 		/** Whether this user may restore from an uploaded dump file (server admins only: a dump can carry code). */
 		can_upload_dump: c.user!.server_admin === true,
@@ -1633,15 +1619,14 @@ async function handlePutBackupConfig(c: Ctx): Promise<void> {
 	const b = await orgBackups(c);
 	const cur = await b.config();
 	const next = applyConfigChange(cur, body);
-	// A mounted folder is a place on the server: only the server's admins choose it, so one
-	// organization's admin can't aim its backups (or restores) at another organization's folder.
-	if (next.share.mode === "folder" && next.share.path !== cur.share.path && !c.user!.server_admin) {
-		throw new HttpError(403, "only an admin of the main books can change the folder on the server; use an SMB share or Google Drive, or ask them", "forbidden");
-	}
+	// NFS has no password (anyone may claim any uid): only the server's admins choose the export,
+	// so one organization's admin can't aim its backups (or restores) at another's.
 	if (nfsPlaceChanged(next.share, cur.share) && !c.user!.server_admin) {
-		throw new HttpError(403, "only an admin of the main books can choose an NFS share; use an SMB share or Google Drive, or ask them", "forbidden");
+		throw new HttpError(403, "only an admin of the main books can choose the NFS export; ask them", "forbidden");
 	}
 	await writeConfig(b.dir, next);
+	// The dashboard's "backups are off" goes once an export is set (a failed backup brings back a notice of its own).
+	if (next.share.enabled && !cur.share.enabled) await closeLedgerNotice(c.app.db, "backup").catch(() => {});
 	writeJSON(c.res, 200, await backupsInfo(c));
 }
 
@@ -1651,7 +1636,9 @@ async function handleRunBackup(c: Ctx): Promise<void> {
 	if (!b.databaseUrl) throw new ConflictError("DATABASE_URL is not known to the app");
 	if (c.app.backup.running.has(b.db)) throw new ConflictError("a backup is already running");
 	if (c.app.backup.restoring.has(b.db)) throw new ConflictError("a restore is running");
-	const job = runBackup({ dir: b.dir, config: await b.config(), databaseUrl: b.databaseUrl, trigger: "manual", google: c.app.backup.google, csvDir: await filesDir(c.app) })
+	const config = await b.config();
+	if (!config.share.enabled) throw new ConflictError(BACKUPS_OFF);
+	const job = runBackup({ dir: b.dir, config, databaseUrl: b.databaseUrl, trigger: "manual", csvDir: await filesDir(c.app) })
 		.catch((err: Error) => log.error("backup failed", { err: err.message }))
 		.finally(() => {
 			c.app.backup.running.delete(b.db);
@@ -1664,53 +1651,16 @@ async function handleRunBackup(c: Ctx): Promise<void> {
 
 async function handleTestShare(c: Ctx): Promise<void> {
 	await requireBackups(c);
-	// The settings as they are on the page (not saved yet); a missing password means the saved one.
+	// The settings as they are on the page (not saved yet).
 	const body = await decodeBody(c, true, (v) => (v && typeof v === "object" && !Array.isArray(v) ? (plainJson(v) as Record<string, unknown>) : null));
-	if (!body) throw new DecodeError("expected the share settings");
+	if (!body) throw new DecodeError("expected the NFS export's settings");
 	const b = await orgBackups(c);
 	const cur = (await b.config()).share;
 	const err = new ValidationError();
 	const t = checkShare({ keep_days: 30, ...body, enabled: true }, cur, err);
 	err.throwIfAny();
-	if (t.mode === "folder" && t.path !== cur.path && !c.user!.server_admin) throw new HttpError(403, "only an admin of the main books can change the folder on the server", "forbidden");
-	if (nfsPlaceChanged(t, cur) && !c.user!.server_admin) throw new HttpError(403, "only an admin of the main books can choose an NFS share", "forbidden");
+	if (nfsPlaceChanged(t, cur) && !c.user!.server_admin) throw new HttpError(403, "only an admin of the main books can choose the NFS export", "forbidden");
 	writeJSON(c.res, 200, await testShare(t, b.work));
-}
-
-async function handleGoogleConnect(c: Ctx): Promise<void> {
-	await requireBackups(c);
-	const b = await orgBackups(c);
-	const code = await startDeviceFlow((await b.config()).google, c.app.backup.google);
-	c.app.backup.device.set(b.db, code);
-	writeJSON(c.res, 200, { user_code: code.user_code, verification_url: code.verification_url, expires_at: new Date(code.expires_at).toISOString(), interval: code.interval });
-}
-
-async function handleGooglePoll(c: Ctx): Promise<void> {
-	await requireBackups(c);
-	const b = await orgBackups(c);
-	const code = c.app.backup.device.get(b.db);
-	if (!code) throw new ConflictError("start connecting first");
-	const config = await b.config();
-	// Each organization's backups go in a Drive folder of their own.
-	const org = b.db ? await getOrganization(c.app, currentOrg().id) : null;
-	const r = await pollDeviceFlow(config.google, code, c.app.backup.google, org ? `Ledger backups – ${org.name}` : undefined);
-	if (r.state === "connected") {
-		await writeConfig(b.dir, { ...config, google: { ...r.google, enabled: true } });
-		c.app.backup.device.delete(b.db);
-		writeJSON(c.res, 200, { state: "connected", account: r.google.account });
-		return;
-	}
-	if (r.state !== "pending") c.app.backup.device.delete(b.db);
-	writeJSON(c.res, 200, { state: r.state, account: "" });
-}
-
-async function handleGoogleDisconnect(c: Ctx): Promise<void> {
-	await requireBackups(c);
-	const b = await orgBackups(c);
-	const config = await b.config();
-	await revokeGoogle(config.google, c.app.backup.google);
-	await writeConfig(b.dir, { ...config, google: { ...config.google, enabled: false, refresh_token: "", folder_id: "", account: "" } });
-	writeJSON(c.res, 200, await backupsInfo(c));
 }
 
 async function handleSearch(c: Ctx): Promise<void> {
@@ -2801,9 +2751,6 @@ const ROUTES: Route[] = [
 	route("POST", "/backups/restore/upload/finish", "admin", handleRestoreUploadFinish),
 	route("DELETE", "/backups/restore/upload", "admin", handleRestoreUploadDelete),
 	route("POST", "/backups/share/test", "admin", handleTestShare),
-	route("POST", "/backups/google/connect", "admin", handleGoogleConnect),
-	route("POST", "/backups/google/poll", "admin", handleGooglePoll),
-	route("POST", "/backups/google/disconnect", "admin", handleGoogleDisconnect),
 
 	route("GET", "/integrations/llm", "server", handleGetLlm),
 	route("PUT", "/integrations/llm", "server", handlePutLlm),

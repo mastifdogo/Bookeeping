@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import pg from "pg";
 import path from "node:path";
 import { expectStatus, multipartBody, sessionFrom, setupTestApp, type TestApp } from "./harness.ts";
 import { insertJournalEntry, lockAccounts } from "../src/ledger.ts";
@@ -15,8 +16,7 @@ import { fileOldHandoffs } from "../src/module-files.ts";
 import { fakeGitHub } from "./fake-github.ts";
 import { today } from "../src/date.ts";
 import { postItem } from "../src/dashboard.ts";
-import { fetchDriveBackup, orgBackupDir, readBackupStatus, readConfig, readOrgConfig, runBackup } from "../src/backup.ts";
-import { fakeGoogle } from "./fake-google.ts";
+import { BACKUPS_OFF, fetchShareBackup, localCopy, noticeBackupsOff, orgBackupDir, readBackupStatus, readConfig, readOrgConfig, runBackup, writeConfig } from "../src/backup.ts";
 import { startFakeNfs } from "./fake-nfs.ts";
 import { fakeAi, fakeGmail, fakeMail } from "./fake-services.ts";
 import { fakeDocwiki } from "./fake-docwiki.ts";
@@ -1554,17 +1554,29 @@ test("reconciliation: debits and credits, and finishing with a difference posts 
 	expectStatus(await call("PATCH", "/accounts/1950", { hidden: "no" }), 400);
 });
 
-test("backups: settings, a mounted share and Google Drive", async (t) => {
+/** A fake NFS server whose export /mnt/tank/backups is a local folder; Ledger is pointed at it for the test. */
+async function fakeNfsExport(t: { after: (fn: () => unknown) => void }) {
+	const top = await mkdtemp(path.join(tmpdir(), "ledger-nfs-"));
+	const exp = path.join(top, "mnt", "tank", "backups");
+	await mkdir(exp, { recursive: true });
+	const srv = await startFakeNfs(top);
+	const prev = process.env.LEDGER_NFS_PORT;
+	process.env.LEDGER_NFS_PORT = String(srv.port);
+	t.after(async () => {
+		if (prev === undefined) delete process.env.LEDGER_NFS_PORT;
+		else process.env.LEDGER_NFS_PORT = prev;
+		await srv.close();
+		await rm(top, { recursive: true, force: true });
+	});
+	const share = (directory: string, keep_days = 30) => ({ enabled: true, server: "127.0.0.1", share: "/mnt/tank/backups", directory, uid: 1000, gid: 1000, keep_days });
+	return { exp, share };
+}
+
+test("backups: settings, the NFS export, and backups off without one", async (t) => {
 	const ta = await setupTestApp(t);
 	if (!ta) return;
 	const { app, call } = ta;
-	const g = await fakeGoogle(t);
-	app.backup.google = { oauth: g.oauth, api: g.api };
-	const root = await mkdtemp(path.join(tmpdir(), "ledger-bk-"));
-	t.after(() => rm(root, { recursive: true, force: true }));
-	const prevRoots = process.env.BACKUP_SHARE_ROOTS;
-	process.env.BACKUP_SHARE_ROOTS = root;
-	t.after(() => (prevRoots === undefined ? delete process.env.BACKUP_SHARE_ROOTS : (process.env.BACKUP_SHARE_ROOTS = prevRoots)));
+	const nfs = await fakeNfsExport(t);
 
 	// Not set up on this server until the state directory exists.
 	let r = await call("GET", "/backups");
@@ -1573,59 +1585,62 @@ test("backups: settings, a mounted share and Google Drive", async (t) => {
 	expectStatus(await call("POST", "/backups/run"), 409);
 	await mkdir(app.backup.dir, { mode: 0o700 });
 
-	const share = path.join(root, "share", "backups");
-	await mkdir(path.dirname(share));
+	// Before an export is set, backups are off: said on the page, and "Back up now" refuses.
+	r = await call("GET", "/backups");
+	assert.equal(r.json().config.share.enabled, false);
+	r = await call("POST", "/backups/run");
+	expectStatus(r, 409);
+	assert.match(r.text, /Backups are off until an NFS export is set/);
+
 	const settings = {
 		schedule: { enabled: true, days: [1, 3, 5], time: "01:15", timezone: "America/Winnipeg" },
-		share: { enabled: true, mode: "folder", path: share, keep_days: 7 },
-		google: { enabled: false, client_id: "123-abc.apps.googleusercontent.com", client_secret: "secret-1", keep_count: 2 },
+		share: nfs.share("nightly", 7),
 	};
 	r = await call("PUT", "/backups/config", settings);
 	expectStatus(r, 200);
 	let info = r.json();
 	assert.equal(info.available, true);
-	assert.deepEqual(info.config.google, { enabled: false, client_id: settings.google.client_id, has_client_secret: true, connected: false, account: "", keep_count: 2 });
+	assert.deepEqual(info.config.share, settings.share);
 	assert.ok(info.next_run);
-	assert.equal(JSON.stringify(info).includes("secret-1"), false); // secrets stay on the server
-	// Invalid settings.
+	// Invalid settings, and the destinations that are gone.
 	for (const bad of [
-		{ ...settings, share: { ...settings.share, path: "/etc/backups" } },
-		{ ...settings, share: { ...settings.share, path: "relative" } },
+		{ ...settings, share: { ...settings.share, share: "relative" } },
+		{ ...settings, share: { ...settings.share, server: "bad host!" } },
+		{ ...settings, share: { ...settings.share, directory: "../up" } },
+		{ ...settings, share: { ...settings.share, mode: "folder", path: "/mnt/x" } },
+		{ ...settings, share: { ...settings.share, password: "x" } },
 		{ ...settings, schedule: { ...settings.schedule, days: [] } },
-		{ ...settings, share: { ...settings.share, mode: "smb", server: "bad host!", share: "backups" } },
-		{ ...settings, share: { ...settings.share, mode: "smb", server: "nas.local", share: "a/b" } },
-		{ ...settings, share: { ...settings.share, mode: "smb", server: "nas.local", share: "backups", directory: "../up" } },
+		{ ...settings, google: { enabled: false, client_id: "", keep_count: 5 } },
 		{ ...settings, truenas: settings.share },
-		{ ...settings, google: { ...settings.google, enabled: true, client_id: "" } },
-		{ ...settings, google: { ...settings.google, client_id: "nope" } },
 		{ extra: 1 },
 	]) {
 		expectStatus(await call("PUT", "/backups/config", bad), 422);
 	}
-	r = await call("POST", "/backups/share/test", { mode: "folder", path: share });
+	r = await call("POST", "/backups/share/test", settings.share);
 	assert.equal(r.json().ok, true, r.text);
-	r = await call("POST", "/backups/share/test", { mode: "folder", path: path.join(root, "missing", "dir") });
+	r = await call("POST", "/backups/share/test", { ...settings.share, share: "/mnt/tank/missing" });
 	assert.equal(r.json().ok, false);
-	assert.match(r.json().message, /mounted/);
+	for (const gone of ["/backups/google/connect", "/backups/google/poll", "/backups/google/disconnect"]) expectStatus(await call("POST", gone), 404);
 
-	// A backup to the mounted share (pg_dump replaced by a stub file).
+	// A backup to the export (pg_dump replaced by a stub file).
 	const dump = async (f: string) => writeFile(f, "PGDMP fake dump");
-	let out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", google: app.backup.google, dump });
+	let out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", dump });
 	assert.equal(out.status.state, "ok", out.status.message);
 	// One folder per backup, named with its date and time in the schedule's time zone (and offset).
 	// (Beside it, the settings' own backup: settings-<same stamp>/settings.json.)
-	const everything = await readdir(share);
+	const dir = path.join(nfs.exp, "nightly");
+	const everything = await readdir(dir);
 	const folders = everything.filter((n) => n.startsWith("ledger-"));
 	assert.equal(folders.length, 1, folders.join(", "));
 	assert.deepEqual(everything.filter((n) => !n.startsWith("ledger-")), [folders[0]!.replace("ledger-", "settings-")]);
-	assert.deepEqual(await readdir(path.join(share, everything.find((n) => n.startsWith("settings-"))!)), ["settings.json"]);
+	assert.deepEqual(await readdir(path.join(dir, everything.find((n) => n.startsWith("settings-"))!)), ["settings.json"]);
 	assert.match(folders[0]!, /^ledger-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}-0[56]00$/); // America/Winnipeg
-	assert.deepEqual((await readdir(path.join(share, folders[0]!))).sort(), ["general-ledger.csv", "ledger.dump"]);
-	assert.equal((await readdir(path.join(app.backup.dir, "tmp"))).length, 0); // the local copy is removed
+	assert.deepEqual((await readdir(path.join(dir, folders[0]!))).sort(), ["general-ledger.csv", "ledger.dump"]);
+	assert.equal((await readdir(path.join(app.backup.dir, "tmp"))).length, 0); // the working copy is removed
 	info = (await call("GET", "/backups")).json();
 	assert.equal(info.status.state, "ok");
 	assert.deepEqual(info.share_files.map((f: any) => f.name), folders);
-	assert.equal(info.share_files[0].size_bytes, (await stat(path.join(share, folders[0]!, "ledger.dump"))).size + (await stat(path.join(share, folders[0]!, "general-ledger.csv"))).size);
+	assert.equal(info.share_files[0].size_bytes, (await stat(path.join(dir, folders[0]!, "ledger.dump"))).size + (await stat(path.join(dir, folders[0]!, "general-ledger.csv"))).size);
 	assert.ok(info.status.last_ok.share);
 	// A scheduled run only happens when due.
 	out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "scheduled", dump, now: () => Date.parse("2026-10-27T12:00:00Z") });
@@ -1634,91 +1649,69 @@ test("backups: settings, a mounted share and Google Drive", async (t) => {
 	assert.equal(out.ran, true); // Wednesday 01:20 in Winnipeg
 	assert.equal((await readBackupStatus(app.backup.dir)).last_scheduled_for, "2026-10-28T06:15:00.000Z");
 
-	// Connect Google Drive with the device flow.
-	r = await call("POST", "/backups/google/connect");
-	expectStatus(r, 200);
-	assert.equal(r.json().user_code, "ABCD-EFGH");
-	r = await call("POST", "/backups/google/poll");
-	assert.equal(r.json().state, "pending");
-	r = await call("POST", "/backups/google/poll");
-	assert.deepEqual(r.json(), { state: "connected", account: "me@example.com" });
-	info = (await call("GET", "/backups")).json();
-	assert.equal(info.config.google.connected, true);
-	assert.equal(info.config.google.enabled, true);
-
-	// Both destinations; Drive keeps the newest 2.
-	for (let i = 0; i < 3; i++) {
-		out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", google: app.backup.google, dump, now: () => Date.parse(`2026-11-0${i + 1}T10:00:00Z`) });
-		assert.equal(out.status.state, "ok", out.status.message);
-	}
-	// Each backup is a folder in "Ledger backups" (folder-1); the oldest of the three is gone, with its files.
-	const driveFolders = g.files.filter((f) => f.folder && f.name.startsWith("ledger-"));
-	assert.deepEqual(driveFolders.map((f) => f.name).sort(), ["ledger-2026-11-02_05-00-00-0500", "ledger-2026-11-03_05-00-00-0500"]); // Manitoba stays on UTC-5
-	// The settings' backups roll on their own count: the newest 2 of those as well.
-	assert.deepEqual(g.files.filter((f) => f.folder && f.name.startsWith("settings-")).map((f) => f.name).sort(), ["settings-2026-11-02_05-00-00-0500", "settings-2026-11-03_05-00-00-0500"]);
-	assert.ok(driveFolders.every((f) => f.parents[0] === "folder-1"));
-	for (const f of driveFolders) assert.deepEqual(g.files.filter((x) => x.parents.includes(f.id)).map((x) => x.name).sort(), ["general-ledger.csv", "ledger.dump"]);
-	assert.equal(g.files.length, 10);
-
-	// Both destinations offer their backups for a restore; one from Drive can be fetched back.
+	// The export's backups are offered for a restore, and one can be fetched back with the files it
+	// carries: files/_documents (the file store; its name starts with an underscore) and a module's
+	// folder. A name Ledger would never give a file (here with a quote and a semicolon) is left behind.
 	r = await call("GET", "/backups/restorable");
 	expectStatus(r, 200);
-	assert.deepEqual(r.json().backups.filter((b: any) => b.source === "google").map((b: any) => b.name), ["ledger-2026-11-03_05-00-00-0500", "ledger-2026-11-02_05-00-00-0500"]);
-	assert.ok(r.json().backups.some((b: any) => b.source === "share"));
+	assert.ok(r.json().backups.length >= 2 && r.json().backups.every((b: any) => b.source === "share"));
+	const latest = folders[0]!;
+	await mkdir(path.join(dir, latest, "files", "_documents", "receipts"), { recursive: true });
+	await writeFile(path.join(dir, latest, "files", "_documents", "receipts", "12-hydro.pdf"), "%PDF-1.4 hydro");
+	await mkdir(path.join(dir, latest, "files", "sales"), { recursive: true });
+	await writeFile(path.join(dir, latest, "files", "sales", "export (1).csv"), "a,b");
+	await writeFile(path.join(dir, latest, "files", "sales", 'x"; lcd etc; get passwd'), "nope");
 	const fetched = path.join(app.backup.dir, "restore-test");
-	await fetchDriveBackup((await readConfig(app.backup.dir)).google, app.backup.google, "ledger-2026-11-03_05-00-00-0500", fetched);
-	assert.deepEqual((await readdir(fetched)).sort(), ["general-ledger.csv", "ledger.dump"]);
+	await fetchShareBackup((await readConfig(app.backup.dir)).share, "", latest, fetched);
 	assert.equal(await readFile(path.join(fetched, "ledger.dump"), "utf8"), "PGDMP fake dump");
-	await rm(fetched, { recursive: true });
-	// The files a backup carries come back too: files/_documents (the file store; its name starts with an underscore)
-	// and a module's folder. A name Ledger would never give a file (here with a quote and a semicolon) is left behind.
-	const latest = driveFolders.find((f) => f.name === "ledger-2026-11-03_05-00-00-0500")!;
-	const mk = (id: string, name: string, parent: string, data?: string) => g.files.push({ id, name, parents: [parent], size: data?.length ?? 0, ...(data === undefined ? { folder: true } : { data: Buffer.from(data) }) } as any);
-	mk("t-files", "files", latest.id);
-	mk("t-docs", "_documents", "t-files");
-	mk("t-rec", "receipts", "t-docs");
-	mk("t-pdf", "12-hydro.pdf", "t-rec", "%PDF-1.4 hydro");
-	mk("t-mod", "sales", "t-files");
-	mk("t-csv", "export (1).csv", "t-mod", "a,b");
-	mk("t-bad", 'x"; lcd /etc; get passwd', "t-mod", "nope");
-	await fetchDriveBackup((await readConfig(app.backup.dir)).google, app.backup.google, latest.name, fetched);
 	assert.equal(await readFile(path.join(fetched, "files", "_documents", "receipts", "12-hydro.pdf"), "utf8"), "%PDF-1.4 hydro");
 	assert.deepEqual(await readdir(path.join(fetched, "files", "sales")), ["export (1).csv"]);
 	await rm(fetched, { recursive: true });
-	g.files = g.files.filter((f) => !f.id.startsWith("t-"));
 
-	// Drive access revoked: the share still works, so a warning, posted to the dashboard.
-	g.revokedGrant = true;
-	out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", google: app.backup.google, dump });
-	assert.equal(out.status.state, "warning");
-	assert.equal(out.ok, true);
-	assert.match(out.status.message, /revoked or expired/);
+	// The export can't be reached: an error, posted to the dashboard; the next good backup clears it.
+	await writeConfig(app.backup.dir, { ...(await readConfig(app.backup.dir)), share: { ...settings.share, share: "/mnt/tank/missing" } });
+	out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", dump });
+	assert.equal(out.status.state, "error");
+	assert.equal(out.ok, false);
 	let dash = (await call("GET", "/dashboard")).json();
-	assert.deepEqual(
-		dash.notifications.map((n: any) => [n.key, n.level, n.link]),
-		[["backup", "warning", "/settings/backups"]],
-	);
-	g.revokedGrant = false;
-	out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", google: app.backup.google, dump });
+	assert.deepEqual(dash.notifications.map((n: any) => [n.key, n.level, n.link]), [["backup", "danger", "/settings/backups"]]);
+	expectStatus(await call("PUT", "/backups/config", settings), 200);
+	out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", dump });
 	assert.equal(out.status.state, "ok");
 	dash = (await call("GET", "/dashboard")).json();
 	assert.deepEqual(dash.notifications, []); // cleared by the successful backup
 
-	// Nothing turned on: an error.
+	// Turned off: backups are off, said plainly; the dashboard notice comes once (not again while open).
 	r = await call("PUT", "/backups/config", { ...settings, share: { ...settings.share, enabled: false } });
 	expectStatus(r, 200);
-	await call("POST", "/backups/google/disconnect");
-	assert.deepEqual(g.revoked, ["refresh-1"]);
 	out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", dump });
 	assert.equal(out.status.state, "error");
-	assert.match(out.status.message, /no backup destination/);
-	info = (await call("GET", "/backups")).json();
-	assert.equal(info.config.google.connected, false);
-	// Changing the client ID forgets the connection; the secret is kept only for the same client.
-	r = await call("PUT", "/backups/config", { ...settings, google: { enabled: false, client_id: "999-zzz.apps.googleusercontent.com", keep_count: 2 } });
-	assert.equal(r.json().config.google.has_client_secret, false);
+	assert.equal(out.status.message, BACKUPS_OFF);
+	const db = new pg.Client({ connectionString: app.backup.databaseUrl });
+	await db.connect();
+	try {
+		await noticeBackupsOff(db);
+		await noticeBackupsOff(db);
+	} finally {
+		await db.end();
+	}
+	dash = (await call("GET", "/dashboard")).json();
+	assert.deepEqual(dash.notifications.map((n: any) => [n.key, n.title, n.level]), [["backup", "Backups are off", "warning"]]);
+	// Setting an export again takes the notice away.
+	expectStatus(await call("PUT", "/backups/config", settings), 200);
+	assert.deepEqual((await call("GET", "/dashboard")).json().notifications, []);
 	expectStatus(await call("GET", "/backups"), 200);
 	expectStatus(await ta.request("GET", "/api/v1/backups"), 401);
+});
+
+test("backups: with no NFS export, a local copy is kept for updates (the two newest)", async (t) => {
+	const ta = await setupTestApp(t);
+	if (!ta) return;
+	const { app } = ta;
+	await mkdir(app.backup.dir, { mode: 0o700 });
+	const dump = async (f: string) => writeFile(f, "PGDMP local");
+	for (const day of ["01", "02", "03"]) await localCopy(app.backup.dir, app.backup.databaseUrl, Date.parse(`2026-11-${day}T10:00:00Z`), "UTC", dump);
+	assert.deepEqual((await readdir(path.join(app.backup.dir, "local"))).sort(), ["ledger-2026-11-02_10-00-00+0000.dump", "ledger-2026-11-03_10-00-00+0000.dump"]);
 });
 
 test("users and roles", async (t) => {
@@ -3354,19 +3347,44 @@ test("journal entries link to module records", async (t) => {
 	expectStatus(await call("POST", "/m/sales/link/abc", { ref: "a", label: "A" }), 404);
 });
 
-test("backups: settings from Ledger 0.11.2 (TrueNAS folder) carry over", async (t) => {
+test("backups: settings for the destinations that are gone are dropped; an NFS export is kept", async (t) => {
 	const ta = await setupTestApp(t);
 	if (!ta) return;
 	const { app, call } = ta;
 	await mkdir(app.backup.dir, { mode: 0o700 });
-	await writeFile(path.join(app.backup.dir, "config.json"), JSON.stringify({ truenas: { enabled: true, path: "/app/csv_data/nightly", keep_days: 14 } }));
-	await writeFile(path.join(app.backup.dir, "status.json"), JSON.stringify({ state: "ok", results: [{ target: "truenas", ok: true, message: "x" }], last_ok: { truenas: "2026-11-01T02:30:00.000Z", google: null } }));
-	const info = (await call("GET", "/backups")).json();
-	assert.equal(info.config.share.mode, "folder");
-	assert.equal(info.config.share.path, "/app/csv_data/nightly");
-	assert.equal(info.config.share.keep_days, 14);
+	const file = path.join(app.backup.dir, "config.json");
+	const schedule = { enabled: true, days: [2], time: "03:00", timezone: "UTC" };
+	// An SMB share with its password, and Google Drive with its tokens (Ledger 0.46 and before).
+	await writeFile(
+		file,
+		JSON.stringify({
+			schedule,
+			share: { enabled: true, mode: "smb", path: "/app/csv_data/backups", server: "nas.local", share: "backups", directory: "ledger", username: "me", password: "smb-secret", domain: "", uid: 990, gid: 990, keep_days: 14 },
+			google: { enabled: true, client_id: "1-a.apps.googleusercontent.com", client_secret: "g-secret", refresh_token: "refresh-1", folder_id: "f", account: "me@example.com", keep_count: 5 },
+			include_csv: false,
+		}),
+	);
+	await writeFile(path.join(app.backup.dir, "status.json"), JSON.stringify({ state: "warning", results: [{ target: "share", ok: true, message: "x" }, { target: "google", ok: false, message: "y" }], last_ok: { share: "2026-11-01T02:30:00.000Z", google: null } }));
+	let info = (await call("GET", "/backups")).json();
+	assert.deepEqual(info.config.share, { enabled: false, server: "", share: "", directory: "ledger-backups", uid: 990, gid: 990, keep_days: 14 });
+	assert.deepEqual(info.config.schedule, schedule);
+	assert.equal(info.config.include_csv, false);
+	assert.equal("google" in info.config, false);
+	assert.deepEqual(info.status.results.map((x: any) => x.target), ["share"]);
 	assert.equal(info.status.last_ok.share, "2026-11-01T02:30:00.000Z");
-	assert.equal(info.status.results[0].target, "share");
+	// The file is written back without the old secrets (by the user who owns it).
+	const text = await readFile(file, "utf8");
+	for (const secret of ["smb-secret", "g-secret", "refresh-1", "google"]) assert.equal(text.includes(secret), false, secret);
+	// Ledger 0.11.2's TrueNAS folder: off as well.
+	await writeFile(file, JSON.stringify({ truenas: { enabled: true, path: "/app/csv_data/nightly", keep_days: 9 } }));
+	info = (await call("GET", "/backups")).json();
+	assert.equal(info.config.share.enabled, false);
+	assert.equal(info.config.share.keep_days, 9);
+	// An NFS export carries over as it was.
+	const nfs = { enabled: true, server: "10.0.0.5", share: "/mnt/tank/backups", directory: "ledger", uid: 3000, gid: 3000, keep_days: 21 };
+	await writeFile(file, JSON.stringify({ schedule, share: { ...nfs, mode: "nfs", path: "/app/csv_data/backups", username: "", password: "", domain: "" }, google: { enabled: false } }));
+	info = (await call("GET", "/backups")).json();
+	assert.deepEqual(info.config.share, nfs);
 });
 
 test("backups: straight to an NFS export (NFSv4.2)", async (t) => {
@@ -3374,28 +3392,15 @@ test("backups: straight to an NFS export (NFSv4.2)", async (t) => {
 	if (!ta) return;
 	const { app, call } = ta;
 	await mkdir(app.backup.dir, { mode: 0o700 });
-	const top = await mkdtemp(path.join(tmpdir(), "ledger-nfs-"));
-	const exp = path.join(top, "mnt", "tank", "backups");
-	await mkdir(exp, { recursive: true });
-	const srv = await startFakeNfs(top);
-	const prev = process.env.LEDGER_NFS_PORT;
-	process.env.LEDGER_NFS_PORT = String(srv.port);
-	t.after(async () => {
-		if (prev === undefined) delete process.env.LEDGER_NFS_PORT;
-		else process.env.LEDGER_NFS_PORT = prev;
-		await srv.close();
-		await rm(top, { recursive: true, force: true });
-	});
-	const nfs = { enabled: true, mode: "nfs", server: "127.0.0.1", share: "/mnt/tank/backups", directory: "ledger", uid: 1000, gid: 1000, keep_days: 7 };
+	const { exp, share } = await fakeNfsExport(t);
+	const nfs = share("ledger", 7);
 	const schedule = { enabled: false, days: [1], time: "02:30", timezone: "UTC" };
-	const google = { enabled: false, client_id: "", keep_count: 5 };
 
 	let r = await call("POST", "/backups/share/test", nfs);
 	assert.equal(r.json().ok, true, r.text);
-	expectStatus(await call("PUT", "/backups/config", { schedule, share: { ...nfs, share: "relative" }, google }), 422);
-	r = await call("PUT", "/backups/config", { schedule, share: nfs, google });
+	expectStatus(await call("PUT", "/backups/config", { schedule, share: { ...nfs, share: "relative" } }), 422);
+	r = await call("PUT", "/backups/config", { schedule, share: nfs });
 	expectStatus(r, 200);
-	assert.equal(r.json().config.share.mode, "nfs");
 	assert.equal(r.json().config.share.uid, 1000);
 
 	const dump = async (f: string) => writeFile(f, "PGDMP fake dump");
@@ -3412,50 +3417,6 @@ test("backups: straight to an NFS export (NFSv4.2)", async (t) => {
 	assert.ok(info.share_files[0].size_bytes > "PGDMP fake dump".length, "the dump and the CSV copy");
 	r = await call("GET", "/backups/restorable");
 	assert.ok(r.json().backups.some((b: any) => b.source === "share" && b.name === "ledger-2026-11-11_02-30-00+0000"));
-});
-
-// Needs a real SMB server: TEST_SMB=//127.0.0.1/backups and TEST_SMB_USER, TEST_SMB_PASSWORD.
-test("backups: straight to an SMB share", async (t) => {
-	const target = process.env.TEST_SMB;
-	if (!target) return t.skip("TEST_SMB not set");
-	const ta = await setupTestApp(t);
-	if (!ta) return;
-	const { app, call } = ta;
-	await mkdir(app.backup.dir, { mode: 0o700 });
-	const [, server, shareName] = /^\/\/([^/]+)\/(.+)$/.exec(target)!;
-	const dir = `ledger-test-${process.pid}`;
-	const smb = { enabled: true, mode: "smb", server, share: shareName, directory: `${dir}/nightly`, username: process.env.TEST_SMB_USER ?? "", password: process.env.TEST_SMB_PASSWORD ?? "", domain: "", keep_days: 7 };
-	const schedule = { enabled: false, days: [1], time: "02:30", timezone: "UTC" };
-	const google = { enabled: false, client_id: "", keep_count: 5 };
-
-	let r = await call("POST", "/backups/share/test", { ...smb, password: "wrong" });
-	expectStatus(r, 200);
-	assert.equal(r.json().ok, false);
-	assert.match(r.json().message, /user name or password is wrong/);
-	r = await call("POST", "/backups/share/test", { ...smb, share: "no-such-share" });
-	assert.match(r.json().message, /no share by that name/);
-	r = await call("POST", "/backups/share/test", smb);
-	assert.equal(r.json().ok, true, r.text);
-
-	r = await call("PUT", "/backups/config", { schedule, share: smb, google });
-	expectStatus(r, 200);
-	assert.equal(r.json().config.share.has_password, true);
-	assert.equal(JSON.stringify(r.json()).includes(smb.password), false);
-	// Saving again without the password keeps it.
-	const { password: _pw, ...noPassword } = smb;
-	expectStatus(await call("PUT", "/backups/config", { schedule, share: noPassword, google }), 200);
-	assert.equal((await call("POST", "/backups/share/test", noPassword)).json().ok, true);
-
-	const dump = async (f: string) => writeFile(f, "PGDMP fake dump");
-	// An old dump (10 days) is removed after a new one is saved.
-	let out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", dump, now: () => Date.parse("2026-11-01T02:30:00Z") });
-	assert.equal(out.status.state, "ok", out.status.message);
-	out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", dump, now: () => Date.parse("2026-11-11T02:30:00Z") });
-	assert.equal(out.status.state, "ok", out.status.message);
-	assert.match(out.status.results[0]!.message, /Saved ledger-2026-11-11_02-30-00\+0000 to .*; removed 1 older than 7 days/);
-	const info = (await call("GET", "/backups")).json();
-	assert.deepEqual(info.share_files.map((f: any) => f.name), ["ledger-2026-11-11_02-30-00+0000"]);
-	assert.ok(info.share_files[0].size_bytes > "PGDMP fake dump".length, "the dump and the CSV copy");
 });
 
 // ---------------------------------------------------------------------------
@@ -3728,17 +3689,12 @@ test("backups: CSV copies of the general ledger and each module beside the dump"
 	const ta = await setupTestApp(t);
 	if (!ta) return;
 	const { app, call } = ta;
-	const root = await mkdtemp(path.join(tmpdir(), "ledger-csv-bk-"));
-	t.after(() => rm(root, { recursive: true, force: true }));
-	const prevRoots = process.env.BACKUP_SHARE_ROOTS;
-	process.env.BACKUP_SHARE_ROOTS = root;
-	t.after(() => (prevRoots === undefined ? delete process.env.BACKUP_SHARE_ROOTS : (process.env.BACKUP_SHARE_ROOTS = prevRoots)));
+	const nfs = await fakeNfsExport(t);
 	await mkdir(app.backup.dir, { mode: 0o700 });
-	const share = path.join(root, "backups");
+	const share = path.join(nfs.exp, "csv");
 	const settings = {
 		schedule: { enabled: false, days: [1], time: "02:30", timezone: "UTC" },
-		share: { enabled: true, mode: "folder", path: share, keep_days: 30 },
-		google: { enabled: false, client_id: "", keep_count: 5 },
+		share: nfs.share("csv"),
 	};
 	let r = await call("PUT", "/backups/config", settings);
 	expectStatus(r, 200);
@@ -3873,14 +3829,10 @@ test("modules keep files: stored per organization, served to users, carried in b
 	expectStatus(await call("GET", "/modules/bills/storage/olga.pdf"), 404);
 
 	// Backups carry them as files/<module>/…; each organization's backup holds its own.
-	const root = await mkdtemp(path.join(tmpdir(), "ledger-store-bk-"));
-	t.after(() => rm(root, { recursive: true, force: true }));
-	const prevRoots = process.env.BACKUP_SHARE_ROOTS;
-	process.env.BACKUP_SHARE_ROOTS = root;
-	t.after(() => (prevRoots === undefined ? delete process.env.BACKUP_SHARE_ROOTS : (process.env.BACKUP_SHARE_ROOTS = prevRoots)));
+	const nfs = await fakeNfsExport(t);
 	await mkdir(app.backup.dir, { mode: 0o700 });
-	const share = path.join(root, "backups");
-	expectStatus(await call("PUT", "/backups/config", { schedule: { enabled: false, days: [1], time: "02:30", timezone: "UTC" }, share: { enabled: true, mode: "folder", path: share, keep_days: 30 }, google: { enabled: false, client_id: "", keep_count: 5 }, include_csv: false }), 200);
+	const share = path.join(nfs.exp, "backups");
+	expectStatus(await call("PUT", "/backups/config", { schedule: { enabled: false, days: [1], time: "02:30", timezone: "UTC" }, share: nfs.share("backups"), include_csv: false }), 200);
 	const out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", dump: async (f: string) => writeFile(f, "PGDMP"), now: () => Date.parse("2026-11-13T02:30:00Z"), csvDir: app.csvDir });
 	assert.equal(out.status.state, "ok", out.status.message);
 	assert.match(out.status.results[0]!.message, /2 files kept by modules/);
@@ -3888,17 +3840,17 @@ test("modules keep files: stored per organization, served to users, carried in b
 	assert.equal(await readFile(path.join(folder, "files", "bills", "2026", "Acme bill 31.pdf"), "utf8"), "%PDF-1.7 fake");
 	assert.deepEqual(await readdir(path.join(folder, "files", "bills")), ["2026", "notes"], "not the other organization's files");
 	// The other organization's admin sees and manages that organization's backups: until changed,
-	// they follow the main books' share in a folder of their own.
+	// they follow the main books' NFS export in a folder of their own.
 	r = await request("GET", "/api/v1/backups", { cookie: olga });
 	expectStatus(r, 200);
-	const olgaDb = path.basename(r.json().config.share.path);
+	const olgaDb = path.basename(r.json().config.share.directory);
 	assert.match(olgaDb, /_org\d+$/);
-	assert.equal(r.json().config.share.path, path.join(share, olgaDb));
+	assert.equal(r.json().config.share.directory, `backups/${olgaDb}`);
 	assert.equal(r.json().can_change_folder, false);
 	assert.equal(r.json().status.state, "idle", "its own status, not the main books'");
-	const olgaSettings = { schedule: { enabled: true, days: [5], time: "23:00", timezone: "UTC" }, share: { enabled: true, mode: "folder", path: path.join(share, olgaDb), keep_days: 9 }, google: { enabled: false, client_id: "", keep_count: 5 } };
-	// Only the server's admins choose a folder on the server.
-	expectStatus(await request("PUT", "/api/v1/backups/config", { body: { ...olgaSettings, share: { ...olgaSettings.share, path: share } }, cookie: olga }), 403);
+	const olgaSettings = { schedule: { enabled: true, days: [5], time: "23:00", timezone: "UTC" }, share: { ...nfs.share(`backups/${olgaDb}`), keep_days: 9 } };
+	// Only the server's admins choose the NFS export (NFS has no password).
+	expectStatus(await request("PUT", "/api/v1/backups/config", { body: { ...olgaSettings, share: { ...olgaSettings.share, directory: "backups" } }, cookie: olga }), 403);
 	r = await request("PUT", "/api/v1/backups/config", { body: olgaSettings, cookie: olga });
 	expectStatus(r, 200);
 	assert.deepEqual(r.json().config.schedule.days, [5]);
@@ -4051,15 +4003,13 @@ test("restore from a backup: one organization's books replaced; users, sign-ins 
 
 	const root = await mkdtemp(path.join(tmpdir(), "ledger-restore-"));
 	t.after(() => rm(root, { recursive: true, force: true }));
-	const prevRoots = process.env.BACKUP_SHARE_ROOTS;
-	process.env.BACKUP_SHARE_ROOTS = root;
-	t.after(() => (prevRoots === undefined ? delete process.env.BACKUP_SHARE_ROOTS : (process.env.BACKUP_SHARE_ROOTS = prevRoots)));
+	const nfs = await fakeNfsExport(t);
 	await mkdir(app.backup.dir, { mode: 0o700 });
 	// Where the app leaves its request for root (a real server has /var/lib/ledger/update-config).
 	app.update = { config: path.join(root, "update-config"), status: path.join(root, "update-status") };
 	await mkdir(app.update.config, { recursive: true });
-	const share = path.join(root, "backups");
-	expectStatus(await call("PUT", "/backups/config", { schedule: { enabled: false, days: [1], time: "02:30", timezone: "UTC" }, share: { enabled: true, mode: "folder", path: share, keep_days: 3650 }, google: { enabled: false, client_id: "", keep_count: 5 } }), 200);
+	const share = path.join(nfs.exp, "backups");
+	expectStatus(await call("PUT", "/backups/config", { schedule: { enabled: false, days: [1], time: "02:30", timezone: "UTC" }, share: nfs.share("backups", 3650) }), 200);
 	await loadModules(t, app, { bills: `export default function (ctx) { ctx.route("POST", "/save", (req) => ctx.storage.put(req.body.path, req.body.b64)); ctx.route("POST", "/remove", (req) => ctx.storage.remove(req.body.path)); }` });
 
 	// The main books when the backup is made: an account, a module's table, file and settings. And a second organization.
@@ -4092,7 +4042,7 @@ test("restore from a backup: one organization's books replaced; users, sign-ins 
 	// Each organization backs up its own books, by its own settings: the second one follows the
 	// main books' share until its admins choose otherwise, in a folder of its own.
 	const org2Config = await readOrgConfig(app.backup.dir, orgRow.db_name);
-	assert.equal(org2Config.share.path, path.join(share, orgRow.db_name));
+	assert.equal(org2Config.share.directory, `backups/${orgRow.db_name}`);
 	const at1 = () => Date.parse("2026-11-01T02:30:00Z");
 	const made = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", csvDir: app.csvDir, now: at1 });
 	assert.equal(made.status.state, "ok", made.status.message);
@@ -4229,7 +4179,7 @@ test("restore from a backup: one organization's books replaced; users, sign-ins 
 
 	// The second organization restores its own books from its own backups; the main books stay.
 	expectStatus(await call("POST", "/accounts", { code: "3000", name: "Equity", type: "equity", currency: "CAD" }), 201);
-	st = await prepareRestore({ baseDir: app.backup.dir, db: orgRow.db_name, configDir: app.update.config, databaseUrl: org2Url, csvDir: path.join(app.csvDir, ".orgs", orgRow.db_name), google: app.backup.google, source: "share", backup, requestedBy: "tester" });
+	st = await prepareRestore({ baseDir: app.backup.dir, db: orgRow.db_name, configDir: app.update.config, databaseUrl: org2Url, csvDir: path.join(app.csvDir, ".orgs", orgRow.db_name), source: "share", backup, requestedBy: "tester" });
 	assert.equal(st.phase, "waiting", st.message);
 	events.length = 0;
 	notices.length = 0;

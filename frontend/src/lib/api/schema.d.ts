@@ -1223,7 +1223,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The current organization's backup settings, last run and newest backups on the share */
+        /** The current organization's backup settings, last run and newest backups on the NFS export */
         get: operations["getBackups"];
         put?: never;
         post?: never;
@@ -1243,8 +1243,7 @@ export interface paths {
         get?: never;
         /**
          * Save backup settings
-         * @description `google.client_secret` omitted or null keeps the saved secret.
-         *     Changing the client ID disconnects the Google account.
+         * @description Backups go to an NFS export only. Only server admins may choose the export (server, path, folder, uid, gid).
          */
         put: operations["putBackupConfig"];
         post?: never;
@@ -1263,7 +1262,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Back up now (runs in the background) */
+        /**
+         * Back up now (runs in the background)
+         * @description 409 while no NFS export is set (backups are off).
+         */
         post: operations["runBackup"];
         delete?: never;
         options?: never;
@@ -1278,7 +1280,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Backups on the destinations that can be restored */
+        /** Backups on the NFS export that can be restored */
         get: operations["listRestorableBackups"];
         put?: never;
         post?: never;
@@ -1299,7 +1301,7 @@ export interface paths {
         put?: never;
         /**
          * Replace the current organization's books with a backup's
-         * @description Runs in the background: backs up the organization's current books, fetches and checks the chosen backup, then the server stops for a moment while the organization's database and module files are replaced by the backup's. Users, passwords, sign-ins, other organizations and this organization's settings are not touched. If anything fails, nothing is changed. Progress is in `restore` of GET /backups.
+         * @description Runs in the background: backs up the organization's current books (to the NFS export, or with none set, a local copy on the server), fetches and checks the chosen backup, then the server stops for a moment while the organization's database and module files are replaced by the backup's. Users, passwords, sign-ins, other organizations and this organization's settings are not touched. If anything fails, nothing is changed. Progress is in `restore` of GET /backups.
          */
         post: operations["restoreBackup"];
         delete?: never;
@@ -1375,65 +1377,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Check that the network share (as filled in, not saved yet) can be written to
-         * @description Without password, the saved one is used (same server and user).
-         */
+        /** Check that the NFS export (as filled in, not saved yet) can be written to */
         post: operations["testBackupShare"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/backups/google/connect": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Start connecting Google Drive (OAuth device flow)
-         * @description Show the user `user_code` and `verification_url`, then call /backups/google/poll every `interval` seconds.
-         */
-        post: operations["connectGoogle"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/backups/google/poll": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Whether the user has approved access yet */
-        post: operations["pollGoogle"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/backups/google/disconnect": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Disconnect Google Drive (revokes Ledger's access) */
-        post: operations["disconnectGoogle"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3835,42 +3780,31 @@ export interface components {
             /** @example America/Toronto */
             timezone: string;
         };
-        /** @description A network share (SMB/CIFS or NFS) for backups */
+        /** @description The NFS export backups go to; Ledger connects to it itself (NFSv4.2). While disabled, backups are off. */
         ShareTarget: {
             enabled: boolean;
             /**
-             * @description smb: Ledger connects to the SMB share itself; nfs: Ledger connects to the NFS export itself (NFSv4.2); folder: a directory already mounted into the container
-             * @enum {string}
-             */
-            mode: "smb" | "nfs" | "folder";
-            /** @description folder: directory inside the container (under /app/csv_data or /mnt) */
-            path: string;
-            /**
-             * @description smb, nfs: server name or IP address
+             * @description Server name or IP address
              * @example truenas.local
              */
             server: string;
             /**
-             * @description smb: the share's name; nfs: the export's path, e.g. /mnt/tank/backups
-             * @example backups
+             * @description The export's path
+             * @example /mnt/tank/backups
              */
             share: string;
             /**
-             * @description smb, nfs: folder inside the share (created if missing)
+             * @description Folder inside the export (created if missing)
              * @example ledger
              */
             directory: string;
-            username: string;
-            has_password: boolean;
-            /** @description Workgroup or Windows domain, if needed */
-            domain: string;
             /**
-             * @description nfs: the user id Ledger writes as (AUTH_SYS)
+             * @description The user id Ledger writes as (AUTH_SYS)
              * @example 990
              */
             uid: number;
             /**
-             * @description nfs: the group id Ledger writes as (AUTH_SYS)
+             * @description The group id Ledger writes as (AUTH_SYS)
              * @example 990
              */
             gid: number;
@@ -3878,16 +3812,9 @@ export interface components {
         };
         ShareTargetChange: {
             enabled?: boolean;
-            /** @enum {string} */
-            mode?: "smb" | "nfs" | "folder";
-            path?: string;
             server?: string;
             share?: string;
             directory?: string;
-            username?: string;
-            /** @description Omitted or null keeps the saved one; "" clears it */
-            password?: string | null;
-            domain?: string;
             uid?: number;
             gid?: number;
             keep_days?: number;
@@ -3896,24 +3823,17 @@ export interface components {
             schedule?: components["schemas"]["BackupSchedule"];
             include_csv?: boolean;
             share?: components["schemas"]["ShareTargetChange"];
-            google?: {
-                enabled: boolean;
-                client_id: string;
-                client_secret?: string | null;
-                keep_count: number;
-            };
         };
         RestorableBackup: {
             /** @enum {string} */
-            source: "share" | "google";
+            source: "share";
             /** @description The backup's folder */
             name: string;
-            /** @description 0 when not known (Google Drive) */
             size_bytes: number;
             /** Format: date-time */
             modified_at: string;
         };
-        /** @description The current organization's backups (each organization has its own settings, schedule and destinations) */
+        /** @description The current organization's backups (each organization has its own settings, schedule and folder on the NFS export) */
         BackupInfo: {
             /** @description A dump file uploaded for a restore, ready to use */
             upload: {
@@ -3922,7 +3842,7 @@ export interface components {
                 /** Format: date-time */
                 uploaded_at: string;
             } | null;
-            /** @description Whether this user may choose another folder on the server (server admins only) */
+            /** @description Whether this user may choose the NFS export and folder (server admins only) */
             can_change_folder: boolean;
             /** @description Whether this user may restore from an uploaded dump file (server admins only: a dump can carry database code) */
             can_upload_dump: boolean;
@@ -3937,7 +3857,7 @@ export interface components {
                 message: string;
                 backup: string;
                 /** @enum {string} */
-                source: "" | "share" | "google" | "upload";
+                source: "" | "share" | "upload";
                 /** Format: date-time */
                 started_at: string | null;
                 /** Format: date-time */
@@ -3949,14 +3869,6 @@ export interface components {
                 /** @description Also save CSV copies beside each dump: the General Ledger and each module's tables */
                 include_csv: boolean;
                 share: components["schemas"]["ShareTarget"];
-                google: {
-                    enabled: boolean;
-                    client_id: string;
-                    has_client_secret: boolean;
-                    connected: boolean;
-                    account: string;
-                    keep_count: number;
-                };
             };
             status: {
                 /** @enum {string} */
@@ -3972,7 +3884,7 @@ export interface components {
                 size_bytes: number | null;
                 results: {
                     /** @enum {string} */
-                    target: "share" | "google";
+                    target: "share";
                     ok: boolean;
                     message: string;
                 }[];
@@ -3981,8 +3893,6 @@ export interface components {
                 last_ok: {
                     /** Format: date-time */
                     share: string | null;
-                    /** Format: date-time */
-                    google: string | null;
                 };
             };
             /** Format: date-time */
@@ -6645,7 +6555,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Backups, newest first per destination */
+            /** @description Backups, newest first */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -6656,7 +6566,7 @@ export interface operations {
                         backups: components["schemas"]["RestorableBackup"][];
                         /** @description Backups of the settings (settings-…) */
                         settings: components["schemas"]["RestorableBackup"][];
-                        /** @description Destinations that could not be listed */
+                        /** @description Why the NFS export could not be listed */
                         problems: string[];
                         /** @description What the user must type to confirm a restore */
                         confirm: string;
@@ -6680,7 +6590,7 @@ export interface operations {
                      * @description upload: the dump file uploaded with /backups/restore/upload
                      * @enum {string}
                      */
-                    source: "share" | "google" | "upload";
+                    source: "share" | "upload";
                     /** @description The backup's folder (not needed for upload) */
                     backup?: string;
                     confirm: string;
@@ -6794,7 +6704,7 @@ export interface operations {
             content: {
                 "application/json": {
                     /** @enum {string} */
-                    source: "share" | "google";
+                    source: "share";
                     /** @description A settings backup's folder (settings-…) */
                     backup: string;
                 };
@@ -6848,81 +6758,6 @@ export interface operations {
                 };
             };
             422: components["responses"]["Error"];
-            default: components["responses"]["Error"];
-        };
-    };
-    connectGoogle: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Code for the user */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        user_code: string;
-                        verification_url: string;
-                        /** Format: date-time */
-                        expires_at: string;
-                        interval: number;
-                    };
-                };
-            };
-            409: components["responses"]["Error"];
-            default: components["responses"]["Error"];
-        };
-    };
-    pollGoogle: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description State */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        /** @enum {string} */
-                        state: "pending" | "connected" | "denied" | "expired";
-                        account: string;
-                    };
-                };
-            };
-            409: components["responses"]["Error"];
-            default: components["responses"]["Error"];
-        };
-    };
-    disconnectGoogle: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Disconnected */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["BackupInfo"];
-                };
-            };
             default: components["responses"]["Error"];
         };
     };

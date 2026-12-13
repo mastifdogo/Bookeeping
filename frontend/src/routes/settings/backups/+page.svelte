@@ -18,8 +18,7 @@
 	type Form = {
 		schedule: BackupInfo['config']['schedule'];
 		include_csv: boolean;
-		share: Omit<BackupInfo['config']['share'], 'has_password'> & { password: string };
-		google: { enabled: boolean; client_id: string; client_secret: string; keep_count: number };
+		share: BackupInfo['config']['share'];
 	};
 	let info = $state<BackupInfo>(undefined!);
 	let form = $state<Form>(undefined!);
@@ -31,8 +30,7 @@
 		form = {
 			schedule: { ...i.config.schedule, days: [...i.config.schedule.days] },
 			include_csv: i.config.include_csv,
-			share: (({ has_password: _, ...rest }) => ({ ...rest, password: '' }))(i.config.share),
-			google: { enabled: i.config.google.enabled, client_id: i.config.google.client_id, client_secret: '', keep_count: i.config.google.keep_count }
+			share: { ...i.config.share }
 		};
 	}
 
@@ -41,11 +39,10 @@
 	let error: unknown = $state(null);
 	let saved = $state(false);
 	let shareTest = $state<{ ok: boolean; message: string } | null>(null);
-	let device = $state<{ user_code: string; verification_url: string } | null>(null);
-	let deviceMsg = $state('');
-	let showGoogleHelp = $state(false);
 
 	const running = $derived(info.status.state === 'running');
+	/** Backups go to the NFS export only: without one (saved and turned on) they are off. */
+	const off = $derived(!info.config.share.enabled);
 	const fmt = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleString() : '—');
 	const size = (b: number | null) => (b === null ? '' : b < 1024 * 1024 ? `${(b / 1024).toFixed(0)} KiB` : `${(b / 1024 / 1024).toFixed(1)} MiB`);
 	const stateBadge: Record<string, [string, string]> = {
@@ -80,21 +77,15 @@
 		});
 	};
 
-	/** Settings to send: blank secrets keep the saved ones. */
-	const body = () => ({
-		schedule: form.schedule,
-		include_csv: form.include_csv,
-		share: { ...form.share, password: form.share.password || null },
-		google: { ...form.google, client_secret: form.google.client_secret || null }
-	});
+	const body = () => ({ schedule: form.schedule, include_csv: form.include_csv, share: form.share });
 
 	const testShare = () =>
 		act(async () => {
-			shareTest = unwrap(await api().POST('/backups/share/test', { body: { ...form.share, password: form.share.password || null } }));
+			shareTest = unwrap(await api().POST('/backups/share/test', { body: form.share }));
 		});
 
 	// Restore: the backups that can be restored are listed when the card is opened.
-	type Restorable = { source: 'share' | 'google'; name: string; size_bytes: number; modified_at: string };
+	type Restorable = { source: 'share'; name: string; size_bytes: number; modified_at: string };
 	let restorable = $state<Restorable[] | null>(null);
 	let settingsBackups = $state<Restorable[]>([]);
 	let chosenSettings = $state('');
@@ -155,7 +146,7 @@
 	}
 
 	async function restore() {
-		const [source, name] = chosen.split('|') as ['share' | 'google' | 'upload', string];
+		const [source, name] = chosen.split('|') as ['share' | 'upload', string];
 		if (!name || typed !== confirmWord) return;
 		restoreError = null;
 		busy = true;
@@ -171,7 +162,7 @@
 		}
 	}
 	async function restoreSettings() {
-		const [source, name] = chosenSettings.split('|') as ['share' | 'google', string];
+		const [source, name] = chosenSettings.split('|') as ['share', string];
 		if (!name || !confirm(`Replace ${orgName}'s module settings and backup schedule with the ones saved ${when(name)}?`)) return;
 		restoreError = null;
 		settingsDone = '';
@@ -231,54 +222,12 @@
 			if (info.status.state !== 'running') clearInterval(timer);
 		}, 2000);
 	}
-	let pollGoogle: ReturnType<typeof setTimeout> | undefined;
-	onDestroy(() => {
-		clearInterval(timer);
-		clearTimeout(pollGoogle);
-	});
+	onDestroy(() => clearInterval(timer));
 
 	const runNow = () =>
 		act(async () => {
 			info = unwrap(await api().POST('/backups/run'));
 			poll();
-		});
-
-	// Google: save the client first, then show Google's code and wait for approval.
-	const connect = () =>
-		act(async () => {
-			load(unwrap(await api().PUT('/backups/config', { body: body() })));
-			const r = unwrap(await api().POST('/backups/google/connect'));
-			device = r;
-			deviceMsg = 'Waiting for you to approve…';
-			const tick = async () => {
-				try {
-					const p = unwrap(await api().POST('/backups/google/poll'));
-					if (p.state === 'pending') {
-						pollGoogle = setTimeout(tick, r.interval * 1000);
-						return;
-					}
-					device = null;
-					deviceMsg =
-						p.state === 'connected'
-							? `Connected as ${p.account || 'your Google account'}.`
-							: p.state === 'denied'
-								? 'Access was denied.'
-								: 'The code expired; connect again.';
-					load(unwrap(await api().GET('/backups')));
-				} catch (e) {
-					device = null;
-					deviceMsg = '';
-					error = e;
-				}
-			};
-			pollGoogle = setTimeout(tick, r.interval * 1000);
-		});
-
-	const disconnect = () =>
-		act(async () => {
-			if (!confirm('Disconnect Google Drive? Backups already in Drive stay there.')) return;
-			load(unwrap(await api().POST('/backups/google/disconnect')));
-			deviceMsg = '';
 		});
 </script>
 
@@ -290,12 +239,18 @@
 {/if}
 
 <p class="muted">
-	Backups of <strong>{orgName}</strong>. Each organization has its own schedule and destinations, and backs up and restores only its
-	own books; its admins manage them here.
+	Backups of <strong>{orgName}</strong> go to an NFS export on a NAS or another server. Each organization has its own schedule and
+	folder there, and backs up and restores only its own books; its admins manage them here.
 </p>
 
 <ErrorNotice {error} />
 {#if saved}<div class="notice ok">Settings saved.</div>{/if}
+{#if info.available && off}
+	<div class="notice warn" role="status">
+		<strong>Backups are off</strong> until an NFS export is set below{info.can_change_folder ? '' : ' (an admin of the main books chooses it)'}.
+		Until then Ledger keeps only a copy on this server before each update, on the same disk as the books.
+	</div>
+{/if}
 
 <div class="card">
 	<div class="toolbar" style="margin:0">
@@ -303,22 +258,22 @@
 			{#if info.status.state in stateBadge}
 				<span class="badge {stateBadge[info.status.state]![0]}">{stateBadge[info.status.state]![1]}</span>
 			{/if}
-			{info.status.message || 'No backup has run since backups moved into the app.'}
+			{info.status.message || (off ? 'Backups are off.' : 'No backup has run yet.')}
 		</div>
 		<span class="spacer"></span>
-		<button class="primary" onclick={runNow} disabled={busy || running || !info.available}>Back up now</button>
+		<button class="primary" onclick={runNow} disabled={busy || running || !info.available || off} title={off ? 'Set an NFS export first' : undefined}>Back up now</button>
 	</div>
 	{#if info.status.results.length}
 		<ul class="results">
 			{#each info.status.results as r (r.target)}
-				<li class:bad={!r.ok}>{r.ok ? '✓' : '✗'} <strong>{r.target === 'share' ? 'Network share' : 'Google Drive'}</strong>: {r.message}</li>
+				<li class:bad={!r.ok}>{r.ok ? '✓' : '✗'} <strong>NFS export</strong>: {r.message}</li>
 			{/each}
 		</ul>
 	{/if}
 	<p class="muted small" style="margin-bottom:0">
 		Last run: {fmt(info.status.started_at) + (info.status.trigger ? ` (${info.status.trigger})` : '')}
 		{#if info.status.size_bytes}· {size(info.status.size_bytes)}{/if}
-		· Next: {info.next_run ? fmt(info.next_run) : 'none (schedule off)'}
+		· Next: {off ? 'none (backups are off)' : info.next_run ? fmt(info.next_run) : 'none (schedule off)'}
 	</p>
 </div>
 
@@ -355,111 +310,56 @@
 
 	<section class="card">
 		<h2>
-			<label class="inline big"><input type="checkbox" bind:checked={form.share.enabled} /> Network share (SMB or NFS)</label>
+			<label class="inline big"><input type="checkbox" bind:checked={form.share.enabled} disabled={!info.can_change_folder && !info.config.share.server} /> NFS export</label>
 		</h2>
 		<p class="muted small">
-			A shared folder on a NAS or another computer: TrueNAS, Synology, QNAP, Unraid, Windows, a Samba server… Ledger saves
-			each backup there and removes ones older than you choose.
+			A folder on a NAS or another server shared over NFS: TrueNAS, Synology, QNAP, Unraid, a Linux server… Ledger saves each
+			backup there and removes ones older than you choose.
 		</p>
-		<div class="segmented" role="radiogroup" aria-label="How Ledger reaches the share">
-			<label class:on={form.share.mode === 'smb'}><input type="radio" value="smb" bind:group={form.share.mode} /> SMB share</label>
-			<label class:on={form.share.mode === 'nfs'}><input type="radio" value="nfs" bind:group={form.share.mode} disabled={!info.can_change_folder && info.config.share.mode !== 'nfs'} /> NFS export</label>
-			<label class:on={form.share.mode === 'folder'}><input type="radio" value="folder" bind:group={form.share.mode} /> Folder mounted into this container</label>
+		<div class="row">
+			<label style="flex:1; min-width:12rem">Server <input bind:value={form.share.server} required={form.share.enabled} placeholder="nas.local or 192.168.1.20" autocomplete="off" readonly={!info.can_change_folder} /></label>
+			<label style="flex:1; min-width:12rem">Export path <input bind:value={form.share.share} required={form.share.enabled} placeholder="/mnt/tank/backups" autocomplete="off" readonly={!info.can_change_folder} /></label>
+			<label style="flex:1; min-width:9rem">Folder in the export <input bind:value={form.share.directory} placeholder="ledger" autocomplete="off" readonly={!info.can_change_folder} /></label>
 		</div>
-		{#if form.share.mode === 'smb'}
-			<div class="row">
-				<label style="flex:1; min-width:12rem">Server <input bind:value={form.share.server} required placeholder="nas.local or 192.168.1.20" autocomplete="off" /></label>
-				<label style="flex:1; min-width:9rem">Share <input bind:value={form.share.share} required placeholder="backups" autocomplete="off" /></label>
-				<label style="flex:1; min-width:9rem">Folder in the share <input bind:value={form.share.directory} placeholder="ledger" autocomplete="off" /></label>
-			</div>
-			<div class="row">
-				<label style="flex:1; min-width:10rem">User name <input bind:value={form.share.username} autocomplete="off" placeholder="guest if empty" /></label>
-				<label style="flex:1; min-width:10rem">
-					Password
-					<input type="password" bind:value={form.share.password} autocomplete="new-password" placeholder={info.config.share.has_password ? '•••••••• (saved)' : ''} />
-				</label>
-				<label style="min-width:8rem">Domain <input bind:value={form.share.domain} autocomplete="off" placeholder="optional" style="width:9rem" /></label>
-			</div>
+		<div class="row">
+			<label>User id <input type="number" min="0" bind:value={form.share.uid} style="width:7rem" readonly={!info.can_change_folder} /></label>
+			<label>Group id <input type="number" min="0" bind:value={form.share.gid} style="width:7rem" readonly={!info.can_change_folder} /></label>
+		</div>
+		<p class="muted small">
+			Shown as <code>{form.share.server || 'server'}:{form.share.share || '/export'}{form.share.directory ? '/' + form.share.directory : ''}</code>.
+			Ledger connects over NFSv4.2 itself (TCP port 2049) (nothing is mounted, so it works in unprivileged containers). NFS has no password: the
+			files are written as the user and group ids above.
+		</p>
+		{#if !info.can_change_folder}
 			<p class="muted small">
-				Shown as <code>\\{form.share.server || 'server'}\{form.share.share || 'share'}{form.share.directory ? '\\' + form.share.directory.replaceAll('/', '\\') : ''}</code>.
-				The folder is created if it's missing. Give Ledger a user of its own that may write only to this share.
+				Only an admin of the main books can choose the NFS export and folder.
+				{#if !info.config.share.server}Ask them to set one: until then this organization's backups are off.{/if}
 			</p>
-		{:else if form.share.mode === 'nfs'}
-			<div class="row">
-				<label style="flex:1; min-width:12rem">Server <input bind:value={form.share.server} required placeholder="nas.local or 192.168.1.20" autocomplete="off" readonly={!info.can_change_folder} /></label>
-				<label style="flex:1; min-width:12rem">Export path <input bind:value={form.share.share} required placeholder="/mnt/tank/backups" autocomplete="off" readonly={!info.can_change_folder} /></label>
-				<label style="flex:1; min-width:9rem">Folder in the export <input bind:value={form.share.directory} placeholder="ledger" autocomplete="off" readonly={!info.can_change_folder} /></label>
-			</div>
-			<div class="row">
-				<label>User id <input type="number" min="0" bind:value={form.share.uid} style="width:7rem" readonly={!info.can_change_folder} /></label>
-				<label>Group id <input type="number" min="0" bind:value={form.share.gid} style="width:7rem" readonly={!info.can_change_folder} /></label>
-			</div>
-			<p class="muted small">
-				Shown as <code>{form.share.server || 'server'}:{form.share.share || '/export'}{form.share.directory ? '/' + form.share.directory : ''}</code>.
-				Ledger connects over NFSv4.2 itself (TCP port 2049) (nothing is mounted, so it works in unprivileged containers). NFS has no password: the
-				files are written as the user and group ids above.
-			</p>
-			{#if !info.can_change_folder}
-				<p class="muted small">Only an admin of the main books can choose an NFS export. You can use an SMB share or Google Drive instead.</p>
-			{/if}
-			<details>
-				<summary class="small">Setting up the export (TrueNAS and others)</summary>
-				<ol class="small">
-					<li>Turn on NFSv4 for the NFS service (TrueNAS: <strong>System → Services → NFS</strong>, enable NFSv4). Ledger needs NFS 4.2.</li>
-					<li>Limit the export to this container's IP address (TrueNAS: <strong>Hosts</strong> or <strong>Networks</strong>).</li>
-					<li>
-						Set <strong>Mapall User/Group</strong> to a NAS user of its own that owns only this dataset, so the files belong to it
-						whatever ids are sent; or put that user's ids above.
-					</li>
-					<li>
-						Leave <strong>Allow non-root mount</strong> off: Ledger connects from a reserved port, as the NAS expects. (If
-						<strong>Test</strong> says it used an ordinary port, its systemd units are out of date.)
-					</li>
-					<li>Add a periodic ZFS snapshot task on the dataset, so a backup deleted over NFS can still be got back.</li>
-					<li>Press <strong>Test</strong> below.</li>
-				</ol>
-			</details>
-		{:else}
-			<p class="muted small">
-				For a share mounted on the Proxmox host and bind-mounted into this container (ZFS snapshots and replication
-				then cover the backups too).
-			</p>
-			<div class="row">
-				<label style="flex:1; min-width:16rem">
-					Folder in the container
-					<input bind:value={form.share.path} required placeholder="/app/csv_data/backups" readonly={!info.can_change_folder} />
-				</label>
-			</div>
-			{#if !info.can_change_folder}
-				<p class="muted small">Only an admin of the main books can choose another folder on the server. You can use an SMB share or Google Drive instead.</p>
-			{/if}
-			<details>
-				<summary class="small">How to mount a share into the container</summary>
-				<ol class="small">
-					<li>On the NAS, share a folder over NFS or SMB with the Proxmox host.</li>
-					<li>
-						On the Proxmox host, mount it, e.g. <strong>Datacenter → Storage → Add → NFS / SMB/CIFS</strong> (it appears under
-						<code>/mnt/pve/&lt;name&gt;</code>).
-					</li>
-					<li>
-						Bind-mount it into this container (on the host): <code>pct set &lt;CTID&gt; -mp0 /mnt/pve/&lt;name&gt;,mp=/app/csv_data</code>,
-						then restart the container.
-					</li>
-					<li>
-						Unprivileged containers map uid 990 to 100990 on the host: on the host run
-						<code>chown 100990:100990 /mnt/pve/&lt;name&gt;</code> (or allow that uid on the share).
-					</li>
-					<li>Press <strong>Test</strong> below. Paths under <code>/app/csv_data</code> or <code>/mnt</code> can be used.</li>
-				</ol>
-			</details>
 		{/if}
+		<details>
+			<summary class="small">Setting up the export (TrueNAS and others)</summary>
+			<ol class="small">
+				<li>Turn on NFSv4 for the NFS service (TrueNAS: <strong>System → Services → NFS</strong>, enable NFSv4). Ledger needs NFS 4.2.</li>
+				<li>Limit the export to this container's IP address (TrueNAS: <strong>Hosts</strong> or <strong>Networks</strong>).</li>
+				<li>
+					Set <strong>Mapall User/Group</strong> to a NAS user of its own that owns only this dataset, so the files belong to it
+					whatever ids are sent; or put that user's ids above.
+				</li>
+				<li>
+					Leave <strong>Allow non-root mount</strong> off: Ledger connects from a reserved port, as the NAS expects. (If
+					<strong>Test</strong> says it used an ordinary port, its systemd units are out of date.)
+				</li>
+				<li>Add a periodic ZFS snapshot task on the dataset, so a backup deleted over NFS can still be got back.</li>
+				<li>Press <strong>Test</strong> below.</li>
+			</ol>
+		</details>
 		<div class="row">
 			<label>Keep for (days) <input type="number" min="1" max="3650" bind:value={form.share.keep_days} required style="width:7rem" /></label>
-			<button type="button" onclick={testShare} disabled={busy || !info.available}>Test</button>
+			<button type="button" onclick={testShare} disabled={busy || !info.available || !form.share.server || !form.share.share}>Test</button>
 		</div>
 		{#if shareTest}<div class="notice {shareTest.ok ? 'ok' : 'error'}">{shareTest.message}</div>{/if}
 		{#if info.share_files.length}
-			<h3 class="small muted">Newest backups on the share (one folder each, named with its date and time)</h3>
+			<h3 class="small muted">Newest backups on the export (one folder each, named with its date and time)</h3>
 			<table class="files">
 				<tbody>
 					{#each info.share_files as f (f.name)}
@@ -470,72 +370,9 @@
 		{/if}
 	</section>
 
-	<section class="card">
-		<h2>
-			<label class="inline big"><input type="checkbox" bind:checked={form.google.enabled} /> Google Drive</label>
-		</h2>
-		<p class="muted small">
-			Uploads each backup to a <strong>Ledger backups</strong> folder in your Drive. Ledger can only see files it created
-			there, nothing else in your Drive.
-		</p>
-		{#if info.config.google.connected}
-			<div class="notice ok">
-				Connected as <strong>{info.config.google.account || 'your Google account'}</strong>.
-				<button type="button" class="link" onclick={disconnect} disabled={busy}>Disconnect</button>
-			</div>
-		{/if}
-		<div class="row">
-			<label style="flex:1; min-width:16rem">
-				OAuth client ID
-				<input bind:value={form.google.client_id} placeholder="1234567890-abc….apps.googleusercontent.com" autocomplete="off" />
-			</label>
-			<label style="flex:1; min-width:12rem">
-				Client secret
-				<input
-					type="password"
-					bind:value={form.google.client_secret}
-					autocomplete="new-password"
-					placeholder={info.config.google.has_client_secret ? '•••••••• (saved)' : ''}
-				/>
-			</label>
-			<label>Keep newest <input type="number" min="1" max="1000" bind:value={form.google.keep_count} required style="width:6rem" /></label>
-		</div>
-		{#if device}
-			<div class="notice device">
-				Open <a href={device.verification_url} target="_blank" rel="noopener noreferrer">{device.verification_url}</a> and enter
-				<strong class="code">{device.user_code}</strong>
-				<div class="small">{deviceMsg}</div>
-			</div>
-		{:else if deviceMsg}
-			<p class="small">{deviceMsg}</p>
-		{/if}
-		{#if !info.config.google.connected}
-			<button type="button" onclick={connect} disabled={busy || !!device || !form.google.client_id || !info.available || (!form.google.client_secret && !info.config.google.has_client_secret)}>
-				Save and connect Google Drive
-			</button>
-		{/if}
-		<button type="button" class="link small" onclick={() => (showGoogleHelp = !showGoogleHelp)}>How do I get a client ID?</button>
-		{#if showGoogleHelp}
-			<ol class="small">
-				<li>Go to <a href="https://console.cloud.google.com/" target="_blank" rel="noopener noreferrer">console.cloud.google.com</a> and create a project (e.g. "Ledger").</li>
-				<li><strong>APIs &amp; Services → Library</strong>: enable the <strong>Google Drive API</strong>.</li>
-				<li>
-					<strong>OAuth consent screen</strong>: choose <em>External</em>, fill in the app name and your email, and add
-					yourself as a test user. Then <strong>Publish app</strong> (status <em>In production</em>): otherwise Google
-					disconnects Ledger every 7 days. The <code>drive.file</code> permission Ledger asks for doesn't need Google's review.
-				</li>
-				<li>
-					<strong>Credentials → Create credentials → OAuth client ID</strong>, application type
-					<strong>TVs and Limited Input devices</strong>. Copy the client ID and secret here.
-				</li>
-				<li>Press <strong>Save and connect</strong>, open the link shown, and enter the code.</li>
-			</ol>
-		{/if}
-	</section>
-
 	<p>
 		<button class="primary" disabled={busy || !info.available || form.schedule.days.length === 0}>Save settings</button>
-		<span class="muted small">Backups contain all your books and password hashes; keep the destinations private.</span>
+		<span class="muted small">Backups contain all your books and password hashes; keep the export private.</span>
 	</p>
 </form>
 
@@ -543,7 +380,7 @@
 	<h2>Restore from a backup</h2>
 	<p class="muted small">
 		Replaces the books of <strong>{orgName}</strong> with what a backup holds: accounts, entries, module data and the files modules
-		keep. Ledger backs up the current books first, then stops for a moment while it switches. Anything entered since the chosen
+		keep. Ledger backs up the current books first (to the export, or with backups off, to a copy on this server), then stops for a moment while it switches. Anything entered since the chosen
 		backup is no longer in these books afterwards (it is in the backup made just before the restore).
 	</p>
 	<p class="muted small">
@@ -568,7 +405,7 @@
 		{:else}
 			{#each restoreProblems as p (p)}<p class="warn-text small">{p}</p>{/each}
 			{#if restorable.length === 0 && !info.upload}
-				<p>No backups were found on the destinations that are turned on. You can upload a dump file below.</p>
+				<p>{off ? 'Backups are off, so there are none to choose.' : 'No backups were found on the NFS export.'} You can upload a dump file below.</p>
 			{/if}
 			{#if restorable.length > 0 || info.upload}
 				<div class="row">
@@ -579,7 +416,7 @@
 							{#if info.upload}<option value="upload|upload">Uploaded file: {info.upload.filename} · {size(info.upload.size_bytes)}</option>{/if}
 							{#each restorable as b (b.source + b.name)}
 								<option value={`${b.source}|${b.name}`}>
-									{when(b.name)} · {b.source === 'share' ? 'network share' : 'Google Drive'}{b.size_bytes ? ` · ${size(b.size_bytes)}` : ''}
+									{when(b.name)}{b.size_bytes ? ` · ${size(b.size_bytes)}` : ''}
 								</option>
 							{/each}
 						</select>
@@ -614,8 +451,8 @@
 				<p class="muted small">Restoring from a dump file brought from elsewhere is for admins of the main books: such a file is trusted like the server itself.</p>
 			{/if}
 			<p class="muted small">
-				The <code>ledger.dump</code> from one of this organization's backup folders (for example downloaded from Google Drive or copied
-				off the share). Ledger checks it, then you choose it above and confirm.
+				The <code>ledger.dump</code> from one of this organization's backup folders (for example copied
+				off the NFS export). Ledger checks it, then you choose it above and confirm.
 			</p>
 			<h3>Restore settings</h3>
 			{#if settingsDone}<div class="notice ok">{settingsDone}</div>{/if}
@@ -628,7 +465,7 @@
 						<select bind:value={chosenSettings}>
 							<option value="">— choose —</option>
 							{#each settingsBackups as b (b.source + b.name)}
-								<option value={`${b.source}|${b.name}`}>{when(b.name)} · {b.source === 'share' ? 'network share' : 'Google Drive'}</option>
+								<option value={`${b.source}|${b.name}`}>{when(b.name)}</option>
 							{/each}
 						</select>
 					</label>
@@ -636,7 +473,7 @@
 				</div>
 				<p class="muted small">
 					Puts back this organization's module settings and backup schedule as they were then. The books aren't touched, and
-					where backups go (share, Google Drive) stays as it is.
+					where backups go (the NFS export) stays as it is.
 				</p>
 			{/if}
 		{/if}
@@ -685,45 +522,6 @@
 	}
 	.files {
 		max-width: 520px;
-	}
-	.segmented {
-		display: inline-flex;
-		flex-wrap: wrap;
-		border: 1px solid var(--border);
-		border-radius: 8px;
-		overflow: hidden;
-		margin: 0.25rem 0 0.5rem;
-	}
-	.segmented label {
-		display: flex;
-		flex-direction: row;
-		align-items: center;
-		padding: 0.4rem 0.8rem;
-		cursor: pointer;
-		color: var(--text);
-		border-right: 1px solid var(--border);
-	}
-	.segmented label:last-child {
-		border-right: none;
-	}
-	.segmented label.on {
-		background: var(--accent);
-		color: var(--accent-text);
-	}
-	.segmented input {
-		position: absolute;
-		opacity: 0;
-		pointer-events: none;
-	}
-	.segmented label:has(input:focus-visible) {
-		outline: 2px solid var(--accent);
-		outline-offset: -2px;
-	}
-	.code {
-		font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-		font-size: 1.3rem;
-		letter-spacing: 0.08em;
-		margin-left: 0.3rem;
 	}
 	.device {
 		background: var(--warn-bg);

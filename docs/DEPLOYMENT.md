@@ -18,7 +18,7 @@ What runs where:
 | `/usr/local/bin/ledger` | launcher for the server and the `ledger user` CLI |
 | `/usr/local/lib/ledger/` | the server (`ledger.mjs`), the web UI (`web/`) and its Node.js runtime (`node`) |
 | `/usr/local/sbin/ledger-user` | root wrapper: runs `ledger user …` with the service config |
-| `ledger-backup.service` / `.timer` | database backups (`ledger backup run`) to a network share (SMB) and/or Google Drive on the schedule set in the app (see step 8) |
+| `ledger-backup.service` / `.timer` | database backups (`ledger backup run`) to an NFS export on the schedule set in the app (see step 8) |
 | `/var/lib/ledger/backup/` | backup settings, Google credentials and the last result (user `ledger`, 0700) |
 | `/var/lib/ledger/integrations/` | Settings → LLM API and Gmail: API keys, OAuth tokens (user `ledger`, 0700; not in backups) |
 | `ledger-update.timer` / `.path` | automatic updates from GitHub Releases on the schedule set in the app (see step 9) |
@@ -27,7 +27,7 @@ What runs where:
 | `/var/lib/ledger/modules/` | installed modules (root-owned; see [MODULES.md](MODULES.md)) |
 | `/etc/ledger/ledger.env` | configuration, including the DB password (root:ledger, 0640) |
 | `/usr/local/share/ledger/` | `schema.sql`, `grants.sql`, `setup-db.sh`, PostgreSQL tuning |
-| `/app/csv_data/` | the TrueNAS share: CSV uploads/exports; `backups/` holds database dumps (by default) |
+| `/app/csv_data/` | the TrueNAS share: CSV uploads/exports |
 
 ---
 
@@ -317,72 +317,61 @@ Any proxy works (Nginx Proxy Manager, Traefik, OPNsense/HAProxy) as long as it:
 
 ## 8. Backups and restore
 
-Backups are set up in the app under **Settings → Backups**. Since Ledger
-0.14.0 every organization has its own: its admins choose its schedule and
-destinations, and it backs up and restores only its own books. Until an
+Backups are set up in the app under **Settings → Backups**, and go to an
+NFS export only. Until one is set, backups are off: the Backups page and the
+dashboard say so, **Back up now** is turned off, and `ledger backup run`
+(also run by the updater before it installs a release) keeps a copy of each
+database on the server itself instead, in
+`/var/lib/ledger/backup/local/` (the newest two). That copy is a way back
+from a bad update, not a backup: it is on the same disk as the books.
+
+(Ledger 0.46 and earlier could also back up to an SMB share, a folder
+mounted into the container, or Google Drive. On upgrade those settings,
+with the SMB password and Google tokens, are dropped; an NFS export carries
+over as it was. A server that used one of the others has backups off until
+an NFS export is set. Backups already on those destinations stay there:
+restore one by uploading its `ledger.dump`, below, or by hand.)
+
+Every organization has its own settings: its admins choose its schedule and
+retention, and it backs up and restores only its own books. Until an
 organization's admins save their own settings, it follows the main books'
-schedule and network share, in a folder of its own named after its database
-(e.g. `backups/ledger_org2/`); Google Drive is connected per organization.
-Only admins of the main books can point an organization at another folder on
-the server. Settings are kept in `/var/lib/ledger/backup/` (main books) and
-`/var/lib/ledger/backup/orgs/<database>/`.
+schedule and export, in a folder of its own named after its database
+(e.g. `ledger-backups/ledger_org2/`). Only admins of the main books can
+choose the export and folders (anyone who can reach an export can write as
+any user id). Settings are kept in `/var/lib/ledger/backup/` (main books)
+and `/var/lib/ledger/backup/orgs/<database>/`.
 
 - **Schedule**: days, time and time zone (default: every day at 02:30).
   `ledger-backup.timer` checks every 15 minutes whether one is due. Ledger
   also backs up before installing an update.
-- **Network share (SMB or NFS)**: any SMB/CIFS share (TrueNAS, Synology, QNAP,
-  Unraid, Windows, Samba) or NFS export. Either
-  - **Connect to the share**: server, share name, a folder inside it
-    (created if missing), user name, password and optional domain. Ledger
-    uploads each dump with `smbclient` (installed by `install.sh` and the
-    templates; `apt install smbclient` otherwise), so nothing needs mounting
-    and it works in unprivileged containers. Give Ledger a share user of its
-    own that may write only there. The password is kept in
-    `/var/lib/ledger/backup/` (mode 0600, not in the dumps). Or
-  - **NFS export**: server, export path (e.g. `/mnt/tank/backups`), a folder
-    inside it (created if missing), and the user and group ids to write as
-    (default 990, Ledger's own). Ledger speaks NFSv4.2 over TCP itself (port
-    2049 only: no portmapper or mountd), so nothing is mounted and it works
-    in unprivileged containers. NFS has no password, so on the NAS:
-    - turn on NFSv4 (TrueNAS: System → Services → NFS; it serves 4.2);
-    - limit the export to the container's IP address (Hosts/Networks);
-    - set **Mapall User/Group** to a NAS user of its own that owns only that
-      dataset, or enter that user's ids in Ledger;
-    - add a periodic ZFS snapshot task on the dataset: Ledger can delete
-      backups on the export (it removes old ones), but not snapshots, so they
-      protect the backups even if Ledger is compromised.
+- **NFS export**: server, export path (e.g. `/mnt/tank/backups`), a folder
+  inside it (created if missing), and the user and group ids to write as
+  (default 990, Ledger's own). Ledger speaks NFSv4.2 over TCP itself (port
+  2049 only: no portmapper or mountd), so nothing is mounted and it works
+  in unprivileged containers. NFS has no password, so on the NAS:
+  - turn on NFSv4 (TrueNAS: System → Services → NFS; it serves 4.2);
+  - limit the export to the container's IP address (Hosts/Networks);
+  - set **Mapall User/Group** to a NAS user of its own that owns only that
+    dataset, or enter that user's ids in Ledger;
+  - add a periodic ZFS snapshot task on the dataset: Ledger can delete
+    backups on the export (it removes old ones), but not snapshots, so they
+    protect the backups even if Ledger is compromised.
 
-    Leave **Allow non-root mount** (`insecure`) off: it applies to every
-    export on the NAS. Ledger connects from a reserved port (665–1023), as
-    the kernel's own NFS client does: `ledger.service` and the backup units
-    give it `CAP_NET_BIND_SERVICE` and no other capability. If **Test** says
-    it connected from an ordinary port, the units are older than 0.42.1:
-    update Ledger (or rerun `install.sh`).
+  Leave **Allow non-root mount** (`insecure`) off: it applies to every
+  export on the NAS. Ledger connects from a reserved port (665–1023), as
+  the kernel's own NFS client does: `ledger.service` and the backup units
+  give it `CAP_NET_BIND_SERVICE` and no other capability. If **Test** says
+  it connected from an ordinary port, the units are older than 0.42.1:
+  update Ledger (or rerun `install.sh`). The traffic is not encrypted (NFS
+  with `sec=sys`): keep the NAS and Ledger on a network you trust. Servers
+  without NFS 4.2 (NFSv3 or 4.0 only) are not supported.
 
-    Only an admin of the main books can choose an NFS export (anyone who can
-    reach it can write as any user id). The traffic is not encrypted (NFS
-    with `sec=sys`): keep the NAS and Ledger on a network you trust. Servers without NFS 4.2 (NFSv3 or 4.0
-    only) are not supported.
-    Or
-  - **Folder mounted into this container**: a directory such as
-    `/app/csv_data/backups`, the bind mount from step 3 (anything under
-    `/app/csv_data` or `/mnt` works). ZFS snapshots and replication of that
-    dataset cover the dumps too. Settings from Ledger 0.11.2 and earlier
-    ("TrueNAS share") carry over as this.
-
-  **Test** checks the share can be written to. Dumps older than the number of
-  days you set are deleted.
-- **Google Drive**: uploads to a "Ledger backups" folder and keeps the newest
-  N. Ledger uses the `drive.file` permission, so it sees only the files it
-  created. You need your own OAuth client (type *TVs and Limited Input
-  devices*) from console.cloud.google.com; the page walks you through it.
-  Publish the OAuth app ("In production"), or Google disconnects it after 7
-  days.
+  **Test** checks the export can be written to. Backups older than the
+  number of days you set are deleted.
 
 Each backup is a folder named with the date and time it was made, in the
 backup schedule's time zone with its UTC offset, e.g.
-`ledger-2026-11-11_20-30-00-0600/` (on Google Drive, a folder inside
-"Ledger backups"). It holds:
+`ledger-2026-11-11_20-30-00-0600/`. It holds:
 
 ```
 ledger.dump                    the organization's database (pg_dump custom format, checked with pg_restore --list)
@@ -404,12 +393,11 @@ binary columns (files a module stores) appear as
 `(binary, <n> bytes; in the .dump)`, since the dump has the bytes. They're
 for reading in a spreadsheet; the dump is what restores Ledger, and if the
 CSV copies can't be made the dump is still saved and the backup reports a
-warning. Whole folders are removed: on the share once older than the days
-you set, on Google Drive beyond the newest N. (Backups from before 0.13.1,
-single `ledger-<UTC timestamp>.dump` files, are tidied away the same way.)
-If a destination fails,
-the dashboard says so. Settings and the Google credentials are kept in
-`/var/lib/ledger/backup/` (not in the database, so not inside the dumps).
+warning. Whole folders are removed once older than the days you set.
+(Backups from before 0.13.1, single `ledger-<UTC timestamp>.dump` files,
+are tidied away the same way.) If a backup fails, the dashboard says so.
+Settings are kept in `/var/lib/ledger/backup/` (not in the database, so not
+inside the dumps).
 
 ```sh
 systemctl start ledger-backup        # back up now (or "Back up now" in the app)
@@ -417,18 +405,17 @@ journalctl -u ledger-backup -u ledger-backup-scheduled   # see results
 systemctl list-timers ledger-backup.timer
 ```
 
-From Google Drive, download the dump and copy it into the container
-(`pct push <ctid> ledger.dump /root/ledger.dump` on the Proxmox host)
-before restoring. From an SMB share, fetch it inside the container:
-`smbclient //nas/backups -U ledger -c 'cd ledger/ledger-2026-11-11_20-30-00-0600; get ledger.dump /root/ledger.dump'`.
+To restore by hand, copy the dump into the container first, e.g. from a
+machine that mounts the export,
+`pct push <ctid> ledger.dump /root/ledger.dump` on the Proxmox host.
 
 **Restore in the app** (Ledger 0.14.0 and later): Settings → Backups →
 **Restore from a backup**, in the organization whose books you want to
-restore. Choose one of its backups from the network share or Google Drive
-and type RESTORE. Ledger then:
+restore. Choose one of its backups on the NFS export and type RESTORE.
+Ledger then:
 
-1. backs up the organization's current books to its destinations (if that
-   fails, it stops);
+1. backs up the organization's current books to the export (if that fails,
+   it stops; with backups off, it keeps a local copy instead, as above);
 2. fetches the chosen backup and checks its dump;
 3. as root (`ledger update run`, started by `ledger-update.path`), restores
    the dump into a new database beside the live one and applies any
@@ -447,20 +434,21 @@ share). A backup made by a newer Ledger than the one installed is refused.
 The outcome is shown on the Backups page and the organization's dashboard;
 `journalctl -u ledger-update` has the details.
 
-Instead of a backup at a destination you can **upload a dump file** there
-(the `ledger.dump` from one of the organization's backup folders, up to
-8 GiB): Ledger checks it and restores it the same way. A dump file holds the
-books and module data only, so the files modules keep stay as they are.
+Instead of a backup on the export, an admin of the main books can **upload a
+dump file** (the `ledger.dump` from one of the organization's backup
+folders, up to 8 GiB): Ledger checks it and restores it the same way. A dump
+file holds the books and module data only, so the files modules keep stay as
+they are.
 
 **Restore settings** on the same page puts back the organization's module
 settings and backup schedule from one of its `settings-…` backups, without
-touching the books. Where backups go (share, Drive account) is not in the
-file and stays as it is.
+touching the books. Where backups go (the export) is not in the file and
+stays as it is.
 
 **Restore by hand** (keeps the current database as `ledger_old`):
 
 ```sh
-DUMP=/app/csv_data/backups/ledger-2026-10-05_02-30-00-0500/ledger.dump    # pick one
+DUMP=/root/ledger.dump    # copied in from the export (or /var/lib/ledger/backup/local/…)
 systemctl stop ledger
 runuser -u postgres -- psql -c "ALTER DATABASE ledger RENAME TO ledger_old"
 runuser -u postgres -- createdb -O ledger_owner ledger
