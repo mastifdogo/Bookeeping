@@ -367,6 +367,8 @@ const A_TYPE = 1;
 const A_SIZE = 4;
 const A_FILEHANDLE = 19;
 const A_MODE = 33;
+const A_OWNER = 36;
+const A_OWNER_GROUP = 37;
 const A_SPACE_AVAIL = 42;
 const A_TIME_MODIFY = 53;
 
@@ -443,15 +445,19 @@ function readBitmap(r: XdrReader): Set<number> {
 }
 
 /** A fattr4, of the attributes this client asks for (the server sends them in attribute order). */
-function readFattr(r: XdrReader): NfsAttr & { fh?: Buffer; avail?: number } {
+type Fattr = NfsAttr & { fh?: Buffer; avail?: number; mode?: number; owner?: string; group?: string };
+
+function readFattr(r: XdrReader): Fattr {
 	const set = readBitmap(r);
 	const v = new XdrReader(r.opaque());
-	const out: NfsAttr & { fh?: Buffer; avail?: number } = { type: 0, size: 0, mtime: 0 };
+	const out: Fattr = { type: 0, size: 0, mtime: 0 };
 	for (const a of [...set].sort((x, y) => x - y)) {
 		if (a === A_TYPE) out.type = v.u32();
 		else if (a === A_SIZE) out.size = v.u64();
 		else if (a === A_FILEHANDLE) out.fh = Buffer.from(v.opaque());
-		else if (a === A_MODE) v.u32();
+		else if (a === A_MODE) out.mode = v.u32() & 0o7777;
+		else if (a === A_OWNER) out.owner = v.string();
+		else if (a === A_OWNER_GROUP) out.group = v.string();
 		else if (a === A_SPACE_AVAIL) out.avail = v.u64();
 		else if (a === A_TIME_MODIFY) out.mtime = v.i64() * 1000 + Math.floor(v.u32() / 1e6);
 		else break; // not asked for: nothing after it can be read
@@ -725,6 +731,19 @@ export class NfsClient {
 		});
 	}
 
+	/** Owner, group and mode of a file or folder as the server reports them; null if it won't say. */
+	async ownership(fh: Buffer): Promise<{ owner: string; group: string; mode: number } | null> {
+		try {
+			return await this.run([putfh(fh), getattr([A_MODE, A_OWNER, A_OWNER_GROUP])], "reading the owner", (res) => {
+				res.next(OP.PUTFH);
+				const a = readFattr(res.next(OP.GETATTR));
+				return a.mode === undefined ? null : { owner: a.owner ?? "?", group: a.group ?? "?", mode: a.mode };
+			});
+		} catch {
+			return null;
+		}
+	}
+
 	/** The file handle and attributes of name in dir, or null if there's none. */
 	async lookup(dir: Buffer, name: string): Promise<NfsEntry | null> {
 		try {
@@ -980,6 +999,42 @@ export class NfsClient {
 }
 
 export { NF4DIR, NF4REG };
+
+/**
+ * After NFS4ERR_ACCESS (status 13): who owns the deepest folder of directory that
+ * exists, against the uid/gid the client sends, and what to change on the NAS.
+ * Append it to the error's message: `${e.message}${await accessHint(c, t, dir, "Ledger")}`.
+ */
+export async function accessHint(c: NfsClient, t: NfsTarget, directory: string, app = "The app"): Promise<string> {
+	let fh = c.root;
+	let where = t.export;
+	try {
+		for (const part of directory.split("/").filter(Boolean)) {
+			const e = await c.lookup(fh, part);
+			if (!e || e.attr.type !== NF4DIR) break;
+			fh = e.fh;
+			where = `${where.replace(/\/+$/, "")}/${part}`;
+		}
+	} catch {
+		// say what is known
+	}
+	const info = await c.ownership(fh);
+	const sends = `uid ${t.uid}, gid ${t.gid}`;
+	if (!info)
+		return `. ${app} writes as ${sends}: on the NAS, set the export's Mapall User and Mapall Group to a user that can write to ${where}, or set ${app}'s uid/gid to its owner's.`;
+	const num = (s: string) => (/^(\d+)(@.*)?$/.exec(s) ? Number(/^(\d+)/.exec(s)![1]) : null);
+	const uid = num(info.owner);
+	const gid = num(info.group);
+	const allowed =
+		uid === t.uid ? !!(info.mode & 0o200) : gid === t.gid ? !!(info.mode & 0o020) : uid === null || gid === null ? null : !!(info.mode & 0o002);
+	const said = `${where} belongs to ${info.owner}:${info.group} (mode ${info.mode.toString(8)}) and ${app} writes as ${sends}`;
+	if (allowed)
+		return `. ${said}, which those permissions allow, so the NAS is changing or refusing the user: check the export's Maproot/Mapall settings and the dataset's ACL.`;
+	if (uid === 0 || info.owner.split("@")[0] === "root")
+		return `. ${said}. The folder belongs to root, which NFS clients don't get to be: on the NAS give the dataset an ordinary owner with write permission (TrueNAS: Datasets > Permissions > Edit), set the export's Mapall User and Group to that user, and set ${app}'s NFS uid/gid to its ids.`;
+	const ids = uid !== null && gid !== null ? `${uid}/${gid}` : "the owner's";
+	return `. ${said}. On the NAS, set the export's Mapall User and Mapall Group to ${info.owner} and ${info.group} (TrueNAS: Shares > NFS > edit > Advanced Options), or set ${app}'s NFS uid/gid to ${ids}.`;
+}
 
 /** Runs fn with a connected client, closing it afterwards. */
 export async function withNfs<T>(t: NfsTarget, fn: (c: NfsClient) => Promise<T>): Promise<T> {

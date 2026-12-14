@@ -64,9 +64,14 @@ else
 	ledger-user add "$ADMIN_USER" --password-stdin --must-change <"$PW_FILE"
 fi
 
-if ! runuser -u ledger -- sh -c "mkdir -p -m 0750 $CSV_DIR/backups && touch $CSV_DIR/.write-test && rm $CSV_DIR/.write-test" 2>/dev/null; then
+# The CSV directory is usually a bind mount from the host. Backups don't go
+# here (they go to an NFS export, set in the app), but exports, uploads and
+# modules' files do.
+if ! runuser -u ledger -- sh -c "touch $CSV_DIR/.write-test && rm $CSV_DIR/.write-test" 2>/dev/null; then
 	log "WARNING: $CSV_DIR is not writable by the ledger user (UID $(id -u ledger));"
-	log "         exports, uploads and backups will fail until it is (see docs/DEPLOYMENT.md, step 3)."
+	log "         exports, uploads and modules' files will fail until it is."
+	log "         On the Proxmox host: chown $((100000 + $(id -u ledger))):$((100000 + $(id -g ledger))) <the mounted directory>"
+	log "         (see docs/DEPLOYMENT.md, step 3)."
 fi
 
 # Above the console's login prompt, so nobody has to log in to find the web

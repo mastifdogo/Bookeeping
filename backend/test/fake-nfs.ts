@@ -17,6 +17,8 @@ export interface FakeNfs {
 	sessions: { created: number; destroyed: number };
 	/** The client's port of every connection. */
 	ports: number[];
+	/** Folders (local paths) where creating anything is refused with NFS4ERR_ACCESS. */
+	readOnly: Set<string>;
 	close(): Promise<void>;
 }
 
@@ -40,6 +42,7 @@ export async function startFakeNfs(root: string, opts: { minor?: number; secure?
 		return h;
 	};
 	const uids: number[] = [];
+	const readOnly = new Set<string>();
 	const sessions = { created: 0, destroyed: 0 };
 	const slots = new Map<string, number[]>(); // session -> next seqid per slot
 	const verf = Buffer.from("fakeverf");
@@ -55,7 +58,7 @@ export async function startFakeNfs(root: string, opts: { minor?: number; secure?
 		return set;
 	};
 	const fattr = (w: XdrWriter, want: Set<number>, st: Stats, p: string) => {
-		const have = [1, 4, 19, 42, 53].filter((a) => want.has(a));
+		const have = [1, 4, 19, 33, 36, 37, 42, 53].filter((a) => want.has(a));
 		const words = [0, 0];
 		for (const a of have) words[a >> 5] = (words[a >> 5]! | (1 << (a & 31))) >>> 0;
 		w.u32(2).u32(words[0]!).u32(words[1]!);
@@ -64,6 +67,9 @@ export async function startFakeNfs(root: string, opts: { minor?: number; secure?
 			if (a === 1) v.u32(st.isDirectory() ? 2 : 1);
 			if (a === 4) v.u64(st.size);
 			if (a === 19) v.opaque(fhOf(p));
+			if (a === 33) v.u32(st.mode & 0o7777);
+			if (a === 36) v.string(String(st.uid));
+			if (a === 37) v.string(String(st.gid));
 			if (a === 42) v.u64(4e11);
 			if (a === 53) v.i64(Math.floor(st.mtimeMs / 1000)).u32(0);
 		}
@@ -173,6 +179,7 @@ export async function startFakeNfs(root: string, opts: { minor?: number; secure?
 						if (r.u32() !== 2) throw Object.assign(new Error("type"), { nfs: 10007 });
 						const p = path.join(need(), r.string());
 						skipAttrs(r);
+						if (readOnly.has(path.dirname(p))) throw Object.assign(new Error("access"), { nfs: 13 });
 						await fsp.mkdir(p);
 						cur = p;
 						cinfo(body).u32(0);
@@ -187,6 +194,7 @@ export async function startFakeNfs(root: string, opts: { minor?: number; secure?
 							const claim = r.u32();
 							if (claim !== 0) throw new Error("CLAIM_NULL with create");
 							const p = path.join(need(), r.string());
+							if (readOnly.has(path.dirname(p))) throw Object.assign(new Error("access"), { nfs: 13 });
 							const fd = await fsp.open(p, "a");
 							if (size === 0) await fd.truncate(0);
 							await fd.close();
@@ -337,5 +345,5 @@ export async function startFakeNfs(root: string, opts: { minor?: number; secure?
 	});
 	await new Promise<void>((res) => srv.listen(0, "127.0.0.1", res));
 	const port = (srv.address() as net.AddressInfo).port;
-	return { port, uids, sessions, ports, close: () => new Promise<void>((res) => srv.close(() => res())) };
+	return { port, uids, sessions, ports, readOnly, close: () => new Promise<void>((res) => srv.close(() => res())) };
 }

@@ -29,11 +29,10 @@ ProtectSystem=strict
 ReadWritePaths=/app/csv_data
 # The update schedule set in the app (the root updater reads it).
 ReadWritePaths=-/var/lib/ledger/update-config
-# Backup settings and "Back up now" (which writes to the TrueNAS share).
+# Backup settings and "Back up now" (which sends to the NFS export over the network).
 ReadWritePaths=-/var/lib/ledger/backup
 # AI and Gmail settings (API keys, OAuth tokens): Settings → AI / Gmail.
 ReadWritePaths=-/var/lib/ledger/integrations
-ReadWritePaths=-/mnt
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

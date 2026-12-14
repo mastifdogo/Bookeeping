@@ -21,9 +21,9 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ProtectSystem=strict
-# Settings and the temporary dump, plus where a TrueNAS share may be mounted.
+# Settings, status and the temporary dump. The backup goes over the network to
+# the NFS export, so nothing else on this machine is written.
 ReadWritePaths=/var/lib/ledger/backup
-ReadWritePaths=-/app/csv_data
-ReadWritePaths=-/mnt
 ProtectHome=yes
 PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

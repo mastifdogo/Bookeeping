@@ -1,14 +1,16 @@
 # Deploying Ledger in a Proxmox LXC container
 
 This guide installs Ledger and PostgreSQL in one small, unprivileged Debian
-container, with CSV files and nightly database backups on a TrueNAS share.
+container, with CSV files on a TrueNAS share and database backups to an NFS
+export on the NAS.
 
 ```
 Proxmox host
  └─ LXC "ledger" (Debian 13, 1 core, 512 MB)
      ├─ ledger.service        :8080   (Node.js, ~60–90 MB RAM)
      ├─ postgresql             localhost only
-     └─ /app/csv_data  ◄── bind mount ── TrueNAS dataset (CSV files + backups/)
+     ├─ /app/csv_data  ◄── bind mount ── TrueNAS dataset (CSV files)
+     └─ backups ─────── NFS, from Ledger itself ──► TrueNAS NFS export
 ```
 
 What runs where:
@@ -19,7 +21,7 @@ What runs where:
 | `/usr/local/lib/ledger/` | the server (`ledger.mjs`), the web UI (`web/`) and its Node.js runtime (`node`) |
 | `/usr/local/sbin/ledger-user` | root wrapper: runs `ledger user …` with the service config |
 | `ledger-backup.service` / `.timer` | database backups (`ledger backup run`) to an NFS export on the schedule set in the app (see step 8) |
-| `/var/lib/ledger/backup/` | backup settings, Google credentials and the last result (user `ledger`, 0700) |
+| `/var/lib/ledger/backup/` | backup settings and the last result (user `ledger`, 0700) |
 | `/var/lib/ledger/integrations/` | Settings → LLM API and Gmail: API keys, OAuth tokens (user `ledger`, 0700; not in backups) |
 | `ledger-update.timer` / `.path` | automatic updates from GitHub Releases on the schedule set in the app (see step 9) |
 | `/var/lib/ledger/update-config/` | the update schedule, written by the app (user `ledger`) |
@@ -653,6 +655,7 @@ organization stays "being created" until the next `ledger update run`.
 |---------|-----|
 | `status=226/NAMESPACE` when starting | Enable `nesting=1` on the container (`pct set 120 --features nesting=1`, then restart it). Or comment out the `Protect*`/`Private*` lines in `/etc/systemd/system/ledger.service` and run `systemctl daemon-reload`. |
 | Exports or uploads fail with "permission denied" | `/app/csv_data` isn't writable by UID 990 (host UID 100990). See step 3. |
+| Backups fail with NFS "permission denied" | The uid/gid Ledger sends can't write to the backup folder; the message names the folder's owner and mode. On TrueNAS set the export's Mapall User and Group (Shares → NFS → edit → Advanced Options) to the dataset's owner, or set Ledger's NFS uid/gid to the owner's (Settings → Backups). A root-owned dataset needs an ordinary owner first. |
 | `ledger.service` waits forever at boot | `RequiresMountsFor=/app/csv_data`: the bind mount is missing. Check `pct config 120` and the host's TrueNAS mount. |
 | `password authentication failed for user "ledger_app"` | Re-run `APP_PASSWORD=<new> sh /usr/local/share/ledger/setup-db.sh`; it resets the password and updates `ledger.env`. |
 | Log in works but you're logged out immediately behind a proxy | The proxy serves HTTPS but doesn't send `X-Forwarded-Proto`, or `COOKIE_SECURE=true` is set while you browse over plain HTTP. |

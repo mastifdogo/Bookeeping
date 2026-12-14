@@ -28,7 +28,7 @@ import { listTree } from "./module-storage.ts";
 import { closeLedgerNotice, postLedgerNotice } from "./dashboard.ts";
 import { ConflictError, ValidationError } from "./errors.ts";
 import { log } from "./log.ts";
-import { NF4DIR, NF4REG, NfsClient, usedReservedPort, withNfs } from "./nfs.ts";
+import { accessHint, NF4DIR, NF4REG, NfsClient, NfsError, usedReservedPort, withNfs } from "./nfs.ts";
 import { dueSlot, isTimeZone, nextScheduledTime, readSmallFile, writeFileAtomic } from "./update.ts";
 
 export const CONFIG_FILE = "config.json";
@@ -416,9 +416,24 @@ export function nfsPlaceChanged(next: ShareTarget, cur: ShareTarget): boolean {
 
 const nfsTarget = (t: ShareTarget) => ({ server: t.server, export: t.share, uid: t.uid ?? 990, gid: t.gid ?? 990 });
 
+/**
+ * Runs fn on the export; on "permission denied" the error also says whose the
+ * backup folder is against the uid/gid Ledger sends, and what to change on the NAS.
+ */
+async function onNfs<T>(t: ShareTarget, fn: (c: NfsClient) => Promise<T>): Promise<T> {
+	return withNfs(nfsTarget(t), async (c) => {
+		try {
+			return await fn(c);
+		} catch (e) {
+			if (e instanceof NfsError && e.status === 13) e.message += await accessHint(c, nfsTarget(t), t.directory, "Ledger").catch(() => "");
+			throw e;
+		}
+	});
+}
+
 async function testNfs(t: ShareTarget, workDir: string): Promise<{ ok: boolean; message: string; free_bytes: number | null }> {
 	try {
-		return await withNfs(nfsTarget(t), async (c) => {
+		return await onNfs(t, async (c) => {
 			const dir = await c.mkdirp(t.directory);
 			await fsp.mkdir(workDir, { recursive: true, mode: 0o700 });
 			const probe = path.join(workDir, `ledger-nfs-test-${process.pid}-${Date.now()}`);
@@ -489,7 +504,7 @@ async function fetchNfsBackup(t: ShareTarget, name: string, dest: string): Promi
 }
 
 async function copyToNfs(folder: string, items: BackupItem[], t: ShareTarget, now: number): Promise<string> {
-	return withNfs(nfsTarget(t), async (c) => {
+	return onNfs(t, async (c) => {
 		const dir = await c.mkdirp(t.directory);
 		// Upload into a temporary folder, then rename it, so a half-written backup never looks complete.
 		const tmp = `.${folder}.tmp`;

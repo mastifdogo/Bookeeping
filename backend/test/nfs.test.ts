@@ -108,6 +108,18 @@ test("NFS: test, write, list, fetch and remove", async (t) => {
 	assert.equal(srv.sessions.destroyed, srv.sessions.created);
 });
 
+test("NFS: permission denied says whose folder it is", async (t) => {
+	const { exp, work, srv, share } = await setup(t);
+	const folder = path.join(exp, "ledger", "nightly");
+	await mkdir(folder, { recursive: true });
+	srv.readOnly.add(folder);
+	const r = await testShare(share, work);
+	assert.equal(r.ok, false);
+	assert.match(r.message, /permission denied/);
+	assert.match(r.message, /\/mnt\/tank\/backups\/ledger\/nightly belongs to \d+:\d+ \(mode \d+\) and Ledger writes as uid 3000, gid 3001/);
+	assert.match(r.message, /Mapall|ordinary owner/);
+});
+
 test("NFS: a server without NFS 4.2", async (t) => {
 	const { work, share } = await setup(t, 1);
 	const r = await testShare(share, work);

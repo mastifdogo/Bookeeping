@@ -430,13 +430,13 @@ must_change=""
 [ -n "${generated_password:-}" ] && must_change="--must-change"
 ct_sh "ledger-user add '$ADMIN_USER' --password-stdin $must_change </root/.ledger-admin-pw; rc=\$?; rm -f /root/.ledger-admin-pw; exit \$rc"
 
-log "starting Ledger and nightly backups"
+log "starting Ledger, its backup schedule and updater"
 ct systemctl enable --now ledger ledger-backup.timer ledger-update.timer ledger-update.path
 wait_healthy
 
-# Check the share is writable by the service (exports, uploads, backups).
+# Check the share is writable by the service (exports, uploads, modules' files).
 if ! ct runuser -u ledger -- sh -c "touch $CT_CSV_DIR/.write-test && rm $CT_CSV_DIR/.write-test" 2>/dev/null; then
-	warn "the service user cannot write to $CT_CSV_DIR: exports, uploads and backups will fail."
+	warn "the service user cannot write to $CT_CSV_DIR: exports, uploads and modules' files will fail."
 	warn "Make $CSV_PATH writable by host UID $((UNPRIVILEGED * 100000 + LEDGER_UID)) (see docs/DEPLOYMENT.md, step 3)."
 fi
 
