@@ -108,11 +108,12 @@ done
 #   console returns to "login:" without asking for a password.
 #   ifupdown, isc-dhcp-client: Proxmox configures Debian guests through
 #   /etc/network/interfaces.
-#   caddy: HTTPS in front of Ledger (deploy/ledger-tls); openssl prints the
-#   root certificate's fingerprint.
+#   openssl prints the HTTPS root certificate's fingerprint. Caddy itself is
+#   the Caddy project's package, installed by deploy/install.sh
+#   (deploy/caddy-install.sh), not Debian's older one.
 packages=(
 	systemd-sysv dbus login iproute2 iputils-ping ifupdown isc-dhcp-client openssh-server
-	ca-certificates curl less nano procps tzdata debian-archive-keyring caddy openssl
+	ca-certificates curl less nano procps tzdata debian-archive-keyring openssl
 )
 # PostgreSQL 18, from the PostgreSQL project's repository (installed inside
 # the image below): Debian's own is older (13 has 17, 12 has 15).
@@ -124,7 +125,7 @@ REQUIRE=(
 	usr/bin/login sbin/init usr/local/bin/ledger usr/local/lib/ledger/node usr/local/sbin/ledger-user
 	usr/local/sbin/ledger-firstboot usr/local/share/ledger/setup-db.sh "usr/lib/postgresql/$PG_VERSION/bin/postgres"
 	etc/ssl/certs/ca-certificates.crt usr/bin/caddy usr/bin/openssl usr/local/sbin/ledger-tls
-	etc/systemd/system/caddy.service.d/ledger.conf
+	etc/systemd/system/caddy.service.d/ledger.conf usr/local/share/ledger/caddy-install.sh
 )
 # Run inside the finished image as the ledger user: the bundled Node.js loads
 # Ledger's program and answers with the update command's usage text. Catches
@@ -169,12 +170,14 @@ in_root sh /opt/ledger-release/deploy/pgdg.sh
 in_root apt-get update -q >/dev/null
 in_root apt-get install -y -q postgresql-$PG_VERSION >/dev/null
 in_root apt-get clean
-if [ "\$made_resolv" = 1 ]; then rm -f "\$root/etc/resolv.conf"; fi
 need "usr/lib/postgresql/$PG_VERSION/bin/postgres"
 
 # Ledger, installed by its own installer inside the image.
 mkdir -p "\$root/app/csv_data"
+# (It downloads Caddy too, so the image still has name resolution here.)
 in_root env LEDGER_UID=990 CSV_DIR=/app/csv_data sh /opt/ledger-release/deploy/install.sh >/dev/null
+if [ "\$made_resolv" = 1 ]; then rm -f "\$root/etc/resolv.conf"; fi
+in_root sh /usr/local/share/ledger/caddy-install.sh --check || { echo "the image does not have the pinned Caddy" >&2; exit 1; }
 in_root chown ledger:ledger /app/csv_data
 chmod 0750 "\$root/app/csv_data"
 rm -rf "\$root/opt/ledger-release"

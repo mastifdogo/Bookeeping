@@ -28,16 +28,17 @@ if [ ! -x "$src/lib/ledger/node" ]; then
 	fi
 fi
 
-# HTTPS needs Caddy (deploy/ledger-tls). On an install from before HTTPS it
-# is added here, first, so that if apt fails nothing has changed and the
-# updater keeps the running version. Never while the template is built (no
-# systemd there): its package list has Caddy already.
-if [ -d /run/systemd/system ] && ! command -v caddy >/dev/null 2>&1; then
-	echo "==> installing Caddy (HTTPS)"
-	export DEBIAN_FRONTEND=noninteractive
-	apt-get update -q >/dev/null || { echo "apt-get update failed; nothing was changed" >&2; exit 1; }
-	apt-get install -y -q --no-install-recommends caddy openssl >/dev/null ||
-		{ echo "could not install Caddy; nothing was changed" >&2; exit 1; }
+# HTTPS needs Caddy (deploy/ledger-tls): the Caddy project's own package,
+# pinned by version and checksum (deploy/caddy-install.sh), not Debian's much
+# older one. Done first: on an install from before HTTPS, if the download
+# fails nothing has changed and the updater keeps the running version; an
+# install that has Caddy already keeps it and is upgraded next time.
+if ! sh "$src/deploy/caddy-install.sh"; then
+	if ! command -v caddy >/dev/null 2>&1; then
+		echo "Caddy could not be installed; nothing was changed" >&2
+		exit 1
+	fi
+	echo "    WARNING: Caddy was not upgraded; the installed one is kept"
 fi
 
 echo "==> user"
@@ -92,6 +93,7 @@ install -m 0755 "$src/deploy/migrate-db.sh" /usr/local/share/ledger/migrate-db.s
 install -m 0755 "$src/deploy/create-org-db.sh" /usr/local/share/ledger/create-org-db.sh
 install -m 0644 "$src/deploy/postgresql-lowmem.conf" /usr/local/share/ledger/
 install -m 0755 "$src/deploy/ledger-motd.sh" /usr/local/share/ledger/motd.sh
+install -m 0755 "$src/deploy/caddy-install.sh" /usr/local/share/ledger/caddy-install.sh
 # PostgreSQL 18: the package source, and the upgrade of an older cluster
 # (run by `ledger update run` once after an update, or by hand).
 install -m 0755 "$src/deploy/pgdg.sh" /usr/local/share/ledger/pgdg.sh

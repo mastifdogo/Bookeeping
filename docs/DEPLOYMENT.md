@@ -7,7 +7,7 @@ export on the NAS.
 ```
 Proxmox host
  └─ LXC "ledger" (Debian 13, 1 core, 512 MB)
-     ├─ caddy                 :80, :443  HTTPS, certificate authority of its own
+     ├─ caddy 2.11            :80, :443  HTTPS, certificate authority of its own
      ├─ ledger.service        127.0.0.1:8080   (Node.js, ~60–90 MB RAM)
      ├─ postgresql             localhost only
      ├─ /app/csv_data  ◄── bind mount ── TrueNAS dataset (CSV files)
@@ -637,7 +637,8 @@ restored on a server running an older PostgreSQL; the other way round works.
 ### The update that brings HTTPS
 
 A container from before HTTPS is moved over by the first update that has
-it: the installer adds Caddy from Debian (`apt-get install caddy`; if that
+it: the installer adds Caddy (the Caddy project's own package, pinned to 2.11.9
+by `deploy/caddy-install.sh`, which later releases keep current; if that
 fails, nothing changes and the old version keeps running), creates the
 container's certificate authority, sets `HTTP_ADDR=127.0.0.1:8080` and
 starts Caddy. **The old address `http://<container-ip>:8080/` then stops
