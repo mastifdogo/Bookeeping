@@ -387,6 +387,14 @@ it has it, let every user in the container open low ports:
 `echo 'net.ipv4.ip_unprivileged_port_start=0' > /etc/sysctl.d/90-ledger-ports.conf`,
 then `sysctl --system && systemctl restart caddy`.
 
+`bind: address already in use` instead: something else holds port 80 or 443,
+and Caddy starts on neither until it lets go. `ss -ltnp 'sport = :443'` names
+it, and `ledger-tls sync` (run before every Caddy start) prints it in
+`journalctl -u caddy`. Most often it is `tailscaled`: `tailscale serve` (or
+`funnel`), set up before Ledger had HTTPS, answers on the Tailscale address.
+Caddy covers that address itself now: `tailscale serve status` shows what it
+served, `tailscale serve reset` stops it, then `systemctl restart caddy`.
+
 ### Another proxy instead
 
 Ledger works behind any reverse proxy that passes the original `Host`

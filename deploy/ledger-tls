@@ -246,9 +246,29 @@ fingerprint() {
 	openssl x509 -in "$ROOT_COPY" -noout -fingerprint -sha256 | sed 's/^.*=//'
 }
 
+# Anything but Caddy holding TCP port 80 or 443 keeps Caddy from starting at
+# all ("bind: address already in use", restarting every few seconds). Say what
+# holds it and how to free it; on stderr, so it reaches Caddy's journal (sync
+# runs before every start) and the installer's output (setup).
+port_holders() {
+	command -v ss >/dev/null 2>&1 || return 0
+	for port in 80 443; do
+		ss -Hltnp "sport = :$port" 2>/dev/null | grep -v '(("caddy"' |
+			sed -n 's/.*users:(("\([^"]*\)".*/\1/p' | sort -u |
+			while read -r prog; do
+				case $prog in
+				tailscaled) fix="it is 'tailscale serve' (or funnel): see tailscale serve status, then tailscale serve reset" ;;
+				*) fix="stop it or move it to another port" ;;
+				esac
+				echo "$APP-tls: WARNING: $prog holds port $port, so Caddy cannot start; $fix, then systemctl restart caddy" >&2
+			done
+	done
+}
+
 case ${1:-} in
 setup)
 	need_root
+	port_holders
 	current=$(names)
 	[ -n "$current" ] || current=$(detect_names)
 	write yes $current
@@ -264,6 +284,7 @@ setup)
 	;;
 sync)
 	need_root
+	port_holders
 	current=$(names)
 	[ -n "$current" ] || current=$(detect_names)
 	write no $current $(current_ips)
