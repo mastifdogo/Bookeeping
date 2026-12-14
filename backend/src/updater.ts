@@ -34,9 +34,11 @@ import { ORGS_RUN_NOW_FILE } from "./orgs.ts";
 import { performRestore, restoreOps } from "./restore.ts";
 import { backupStateDir } from "./backup.ts";
 import { parseListenAddr } from "./config.ts";
-import { githubHeaders, githubProblem, repoIdentity } from "./github.ts";
+import { githubHeaders, githubProblem, githubToken, githubTokenFile, repoIdentity, TOKEN_RE } from "./github.ts";
 import {
 	EMPTY_STATUS,
+	GITHUB_TOKEN_REQUEST_FILE,
+	readSmallFile,
 	REBOOT_NOW_FILE,
 	RUN_NOW_FILE,
 	baseUpdateRepo,
@@ -118,13 +120,40 @@ async function writeStatus(dirs: UpdateDirs, s: UpdateStatus): Promise<void> {
 	await writeFileAtomic(path.join(dirs.status, STATUS_FILE), JSON.stringify(s, null, 2) + "\n", 0o640, gid);
 }
 
+/**
+ * Where to download a release asset: github.com's public link, or (with a
+ * token, which a private repository needs) the asset's API address.
+ */
+interface Asset {
+	browser: string;
+	api: string;
+}
+
 interface Release {
 	tag: string;
-	tarball: string;
-	sums: string;
+	tarball: Asset;
+	sums: Asset;
 	/** From UPDATE.json, when the release has one: the server it goes with, and the archive of its pages. */
 	server: string | null;
-	web: { name: string; url: string } | null;
+	web: { name: string; url: Asset } | null;
+}
+
+/**
+ * Fetches a release asset. With a token it asks GitHub's API for the asset
+ * (with the token), which answers with a redirect to a signed address on
+ * another host; that one is fetched without the token. Without a token,
+ * the public link.
+ */
+async function fetchAsset(a: Asset, timeoutMs: number): Promise<Response> {
+	const signal = AbortSignal.timeout(timeoutMs);
+	if (!githubToken() || !a.api) return fetch(a.browser, { headers: { "User-Agent": "ledger-updater" }, redirect: "follow", signal });
+	const res = await fetch(a.api, { headers: { ...githubHeaders(a.api, "ledger-updater"), Accept: "application/octet-stream" }, redirect: "manual", signal });
+	const to = res.headers.get("location");
+	if (res.status >= 300 && res.status < 400 && to) {
+		await res.body?.cancel();
+		return fetch(new URL(to, a.api), { headers: { "User-Agent": "ledger-updater" }, redirect: "follow", signal });
+	}
+	return res;
 }
 
 async function latestRelease(o: UpdaterOptions): Promise<Release> {
@@ -132,21 +161,29 @@ async function latestRelease(o: UpdaterOptions): Promise<Release> {
 		headers: { Accept: "application/vnd.github+json", ...githubHeaders(`${o.apiBase}/`, "ledger-updater") },
 		signal: AbortSignal.timeout(30_000),
 	});
+	if (res.status === 404) {
+		throw new Error(
+			githubToken()
+				? `${o.repo} has no published release, or the saved GitHub token can't read it (it needs Contents: read on ${o.repo})`
+				: `${o.repo} has no published release, or it is private: save a read-only GitHub token on the Updates page`,
+		);
+	}
 	if (!res.ok) throw new Error(`${githubProblem(res)} (asking for the latest release of ${o.repo})`);
-	const body = (await res.json()) as { tag_name?: unknown; assets?: { name?: unknown; browser_download_url?: unknown }[] };
+	const body = (await res.json()) as { tag_name?: unknown; assets?: { name?: unknown; browser_download_url?: unknown; url?: unknown }[] };
 	const tag = typeof body.tag_name === "string" ? body.tag_name : "";
 	if (!TAG_RE.test(tag)) throw new Error(`unexpected release tag ${JSON.stringify(tag)}`);
-	const asset = (name: string) => {
+	const asset = (name: string): Asset => {
 		const a = (body.assets ?? []).find((x) => x.name === name);
-		const url = typeof a?.browser_download_url === "string" ? a.browser_download_url : "";
-		if (!/^https?:\/\//.test(url)) throw new Error(`release ${tag} has no ${name}`);
-		return url;
+		const browser = typeof a?.browser_download_url === "string" ? a.browser_download_url : "";
+		const api = typeof a?.url === "string" ? a.url : "";
+		if (!/^https?:\/\//.test(browser) && !/^https?:\/\//.test(api)) throw new Error(`release ${tag} has no ${name}`);
+		return { browser, api };
 	};
 	const rel: Release = { tag, tarball: asset(`ledger-${tag}-linux-${o.arch}.tar.gz`), sums: asset("SHA256SUMS"), server: null, web: null };
 	// What kind of release it is. Anything missing or odd here means a full update, never an error.
 	try {
 		const name = `ledger-web-${tag}.tar.gz`;
-		const res2 = await fetch(asset("UPDATE.json"), { headers: { "User-Agent": "ledger-updater" }, redirect: "follow", signal: AbortSignal.timeout(30_000) });
+		const res2 = await fetchAsset(asset("UPDATE.json"), 30_000);
 		const m = (res2.ok ? await res2.json() : {}) as { version?: unknown; server?: unknown; web?: unknown };
 		if (m.version === tag && typeof m.server === "string" && TAG_RE.test(m.server) && m.web === name) {
 			rel.server = m.server;
@@ -158,9 +195,9 @@ async function latestRelease(o: UpdaterOptions): Promise<Release> {
 	return rel;
 }
 
-async function download(url: string, file: string): Promise<void> {
-	const res = await fetch(url, { headers: { "User-Agent": "ledger-updater" }, redirect: "follow", signal: AbortSignal.timeout(10 * 60_000) });
-	if (!res.ok || !res.body) throw new Error(`download failed (${res.status}): ${url}`);
+async function download(url: Asset, file: string): Promise<void> {
+	const res = await fetchAsset(url, 10 * 60_000);
+	if (!res.ok || !res.body) throw new Error(`download failed (${res.status}): ${path.basename(url.browser || url.api)}`);
 	let size = 0;
 	const limit = new TransformStream<Uint8Array, Uint8Array>({
 		transform(chunk, ctl) {
@@ -240,6 +277,7 @@ async function runCore(
 	now: number,
 	slot: number | null,
 	prev: UpdateStatus,
+	note = "",
 ): Promise<{ ok: boolean; installed: string | null; pagesOnly?: boolean; save: (patch: Partial<UpdateStatus>) => Promise<void>; status: UpdateStatus }> {
 	const status: UpdateStatus = {
 		...prev,
@@ -252,7 +290,9 @@ async function runCore(
 		last_scheduled_for: slot !== null ? new Date(slot).toISOString() : prev.last_scheduled_for,
 	};
 	const save = async (patch: Partial<UpdateStatus>) => {
-		Object.assign(status, patch);
+		Object.assign(status, patch, { github_token: githubToken() ? "saved" : "none" });
+		// A token just saved or removed on the Updates page is mentioned in every message of this run.
+		if (patch.message !== undefined && note && !patch.message.startsWith(note)) status.message = note + patch.message;
 		log.info("update", { state: status.state, message: status.message });
 		await writeStatus(o.dirs, status);
 	};
@@ -303,6 +343,28 @@ async function runCore(
 }
 
 /**
+ * Takes a GitHub token the Updates page left (github-token in the config
+ * directory): deletes the request, and keeps a token in the root-only
+ * githubTokenFile, or removes that file for "clear". Returns what to tell
+ * the page, or null when there was no request. The request is read without
+ * following links, and only a string that looks like a token is kept.
+ */
+export async function takeGithubToken(dirs: UpdateDirs, tokenFile = githubTokenFile()): Promise<string | null> {
+	const req = path.join(dirs.config, GITHUB_TOKEN_REQUEST_FILE);
+	if ((await fsp.lstat(req).catch(() => null)) === null) return null;
+	const text = ((await readSmallFile(req)) ?? "").trim();
+	await fsp.rm(req, { force: true });
+	if (text === "clear") {
+		await fsp.rm(tokenFile, { force: true });
+		return "GitHub token removed. ";
+	}
+	if (!TOKEN_RE.test(text)) return "That GitHub token was not saved: it doesn't look like one. ";
+	await fsp.mkdir(path.dirname(tokenFile), { recursive: true, mode: 0o755 });
+	await writeFileAtomic(tokenFile, text + "\n", 0o600);
+	return "GitHub token saved. ";
+}
+
+/**
  * Runs one update if one is requested or due, and syncs modules. Never
  * throws: failures are recorded in the status files.
  *
@@ -318,7 +380,8 @@ export async function runUpdater(o: UpdaterOptions): Promise<UpdateOutcome> {
 			() => true,
 			() => false,
 		);
-	const manual = await take(RUN_NOW_FILE);
+	const tokenNote = await takeGithubToken(o.dirs);
+	const manual = (await take(RUN_NOW_FILE)) || tokenNote !== null;
 	const modulesRequested = await take(MODULES_RUN_NOW_FILE);
 	const rebootRequested = await take(REBOOT_NOW_FILE);
 	const schedule: UpdateSchedule = await readSchedule(o.dirs);
@@ -336,7 +399,7 @@ export async function runUpdater(o: UpdaterOptions): Promise<UpdateOutcome> {
 	}
 
 	const trigger = manual ? "manual" : slot !== null ? "scheduled" : "startup";
-	const result = core ? await runCore(o, trigger, now, slot, prev) : null;
+	const result = core ? await runCore(o, trigger, now, slot, prev, tokenNote ?? "") : null;
 	const installed = result?.installed ?? null;
 
 	if (o.modules) {

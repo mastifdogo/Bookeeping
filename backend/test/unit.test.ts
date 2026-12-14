@@ -252,7 +252,7 @@ test("GitHub's hourly limit is explained, and a token is only sent to GitHub", a
 		assert.equal(githubHeaders("https://api.github.com/repos/o/r").Authorization, "Bearer ghp_abcdefghijklmnopqrstuvwxyz0123456789");
 		assert.equal(githubHeaders("https://example.com/x.tar.gz").Authorization, undefined);
 		assert.doesNotMatch(githubProblem(limited), /LEDGER_GITHUB_TOKEN=/);
-		assert.match(githubProblem(new Response("", { status: 401 })), /refused the token/);
+		assert.match(githubProblem(new Response("", { status: 401 })), /refused the saved GitHub token/);
 		process.env.LEDGER_GITHUB_TOKEN = "has spaces and\nnewlines";
 		assert.equal(githubHeaders("https://api.github.com/x").Authorization, undefined);
 	} finally {

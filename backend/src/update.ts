@@ -19,6 +19,11 @@ export const SCHEDULE_FILE = "schedule.json";
 export const RUN_NOW_FILE = "run-now";
 /** Written by the app's "Reboot now" button; the root updater reboots the container. */
 export const REBOOT_NOW_FILE = "reboot-now";
+/**
+ * Written by the Updates page: a read-only GitHub token (or "clear"), which
+ * the root updater moves into a root-only file (github.ts githubTokenFile).
+ */
+export const GITHUB_TOKEN_REQUEST_FILE = "github-token";
 /** Ledger's own repository, as renamed in the app (only renames of the same repository are honoured). */
 export const REPO_FILE = "repo";
 export const DEFAULT_UPDATE_REPO = "mastifdogo/Bookeeping";
@@ -83,6 +88,8 @@ export interface UpdateStatus {
 	installed_version: string | null;
 	/** The scheduled time the last scheduled run was for (ISO 8601). */
 	last_scheduled_for: string | null;
+	/** Whether the updater has a GitHub token (saved on the Updates page, or in ledger.env); null before it said. */
+	github_token?: "saved" | "none" | null;
 }
 
 export const EMPTY_STATUS: UpdateStatus = {
@@ -94,6 +101,7 @@ export const EMPTY_STATUS: UpdateStatus = {
 	latest_version: null,
 	installed_version: null,
 	last_scheduled_for: null,
+	github_token: null,
 };
 
 // ---------------------------------------------------------------------------
@@ -239,6 +247,20 @@ export async function updaterInstalled(dirs: UpdateDirs): Promise<boolean> {
 /** Asks the updater to run now (picked up by ledger-update.path). */
 export async function requestRunNow(dirs: UpdateDirs): Promise<void> {
 	await writeFileAtomic(path.join(dirs.config, RUN_NOW_FILE), new Date().toISOString() + "\n", 0o640);
+}
+
+/**
+ * Hands a GitHub token (or "clear", to forget it) to the root updater, which
+ * keeps it where only it can read it and checks for updates with it. Only
+ * the app's user can read the request in the meantime.
+ */
+export async function requestGithubToken(dirs: UpdateDirs, token: string): Promise<void> {
+	await writeFileAtomic(path.join(dirs.config, GITHUB_TOKEN_REQUEST_FILE), token + "\n", 0o600);
+}
+
+/** Whether a token from the Updates page is waiting for the updater. */
+export async function githubTokenPending(dirs: UpdateDirs): Promise<boolean> {
+	return (await fsp.lstat(path.join(dirs.config, GITHUB_TOKEN_REQUEST_FILE)).catch(() => null)) !== null;
 }
 
 /** Asks the updater to reboot the container (picked up by ledger-update.path). */

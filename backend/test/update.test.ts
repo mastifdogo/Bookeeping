@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { mkdtemp, mkdir, readFile, rm, stat, writeFile, access } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile, access } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
@@ -13,12 +13,15 @@ import {
 	isNewer,
 	lastScheduledTime,
 	nextScheduledTime,
+	githubTokenPending,
 	readStatus,
+	requestGithubToken,
+	requestRunNow,
 	validateSchedule,
 	writeSchedule,
 	type UpdateSchedule,
 } from "../src/update.ts";
-import { runUpdater, webOps, type SystemOps } from "../src/updater.ts";
+import { runUpdater, takeGithubToken, webOps, type SystemOps } from "../src/updater.ts";
 import { installedServerVersion, installedVersion } from "../src/update.ts";
 import { chooseUpdateRepo } from "../src/updater.ts";
 import { fakeGitHub } from "./fake-github.ts";
@@ -114,7 +117,13 @@ interface Fake {
 	setLatest(tag: string, opts?: { corrupt?: boolean; server?: string; corruptWeb?: boolean }): Promise<void>;
 	healthy: boolean;
 	webHealthy: boolean;
+	/** Like a private repository: nothing without the token GOOD_TOKEN, assets only through the API. */
+	private: boolean;
+	/** Requests that carried a token to the signed download address. */
+	leaks: string[];
 }
+
+const GOOD_TOKEN = "github_pat_" + "a".repeat(40);
 
 async function fakeWorld(t: import("node:test").TestContext): Promise<Fake> {
 	const root = await mkdtemp(path.join(tmpdir(), "ledger-update-"));
@@ -124,6 +133,23 @@ async function fakeWorld(t: import("node:test").TestContext): Promise<Fake> {
 	for (const d of [dirs.config, dirs.status, cacheDir, assets]) await mkdir(d, { recursive: true });
 	let release: object = {};
 	const server: Server = createServer(async (req, res) => {
+		const auth = req.headers.authorization ?? "";
+		if (fake.private && req.url?.startsWith("/repos/") && auth !== `Bearer ${GOOD_TOKEN}`) {
+			res.writeHead(auth ? 401 : 404).end();
+			return;
+		}
+		if (req.url?.startsWith("/repos/o/r/releases/assets/")) {
+			// GitHub answers with a redirect to a signed address on another host.
+			if (req.headers.accept !== "application/octet-stream") return void res.writeHead(415).end();
+			res.writeHead(302, { Location: `/signed/${path.basename(req.url)}` }).end();
+			return;
+		}
+		if (req.url?.startsWith("/signed/")) {
+			if (auth) fake.leaks.push(req.url);
+		} else if (fake.private && req.url !== "/repos/o/r/releases/latest") {
+			res.writeHead(404).end();
+			return;
+		}
 		if (req.url === "/repos/o/r/releases/latest") {
 			res.writeHead(200, { "Content-Type": "application/json" });
 			res.end(JSON.stringify(release));
@@ -151,6 +177,8 @@ async function fakeWorld(t: import("node:test").TestContext): Promise<Fake> {
 		calls: [],
 		healthy: true,
 		webHealthy: true,
+		private: false,
+		leaks: [],
 		sys: {
 			installWeb: async (dir, version) => {
 				await access(path.join(dir, "web", "200.html"));
@@ -177,7 +205,7 @@ async function fakeWorld(t: import("node:test").TestContext): Promise<Fake> {
 			execFileSync("tar", ["-czf", path.join(assets, `${name}.tar.gz`), "-C", path.join(root, "stage"), name]);
 			const sum = createHash("sha256").update(await readFile(path.join(assets, `${name}.tar.gz`))).digest("hex");
 			let sums = `${opts.corrupt ? "0".repeat(64) : sum}  ${name}.tar.gz\n`;
-			const more: { name: string; browser_download_url: string }[] = [];
+			const more: { name: string; browser_download_url: string; url?: string }[] = [];
 			if (opts.server) {
 				const web = `ledger-web-${tag}`;
 				await mkdir(path.join(root, "stage", web, "web", "_app"), { recursive: true });
@@ -188,13 +216,14 @@ async function fakeWorld(t: import("node:test").TestContext): Promise<Fake> {
 				sums += `${opts.corruptWeb ? "0".repeat(64) : webSum}  ${web}.tar.gz\n`;
 				await writeFile(path.join(assets, "UPDATE.json"), JSON.stringify({ version: tag, server: opts.server, web: `${web}.tar.gz` }));
 				more.push({ name: `${web}.tar.gz`, browser_download_url: `${base}/${web}.tar.gz` }, { name: "UPDATE.json", browser_download_url: `${base}/UPDATE.json` });
+				for (const m of more) m.url = `${base}/repos/o/r/releases/assets/${m.name}`;
 			}
 			await writeFile(path.join(assets, "SHA256SUMS"), sums);
 			release = {
 				tag_name: tag,
 				assets: [
-					{ name: `${name}.tar.gz`, browser_download_url: `${base}/${name}.tar.gz` },
-					{ name: "SHA256SUMS", browser_download_url: `${base}/SHA256SUMS` },
+					{ name: `${name}.tar.gz`, browser_download_url: `${base}/${name}.tar.gz`, url: `${base}/repos/o/r/releases/assets/${name}.tar.gz` },
+					{ name: "SHA256SUMS", browser_download_url: `${base}/SHA256SUMS`, url: `${base}/repos/o/r/releases/assets/SHA256SUMS` },
 					...more,
 				],
 			};
@@ -517,4 +546,87 @@ test("the pages are replaced on disk and can be put back; the server version sta
 	assert.equal(installedVersion(lib), "v0.7.0");
 	// Nothing left to put back a second time.
 	await assert.rejects(ops.rollbackWeb("v0.7.0"));
+});
+
+// ---------------------------------------------------------------------------
+// A private repository: the token from the Updates page
+// ---------------------------------------------------------------------------
+
+async function withTokenFile(t: import("node:test").TestContext, apiBase: string): Promise<string> {
+	const dir = await mkdtemp(path.join(tmpdir(), "ledger-token-"));
+	const file = path.join(dir, "etc", "github-token");
+	const before = { file: process.env.LEDGER_GITHUB_TOKEN_FILE, api: process.env.LEDGER_UPDATE_API, env: process.env.LEDGER_GITHUB_TOKEN };
+	process.env.LEDGER_GITHUB_TOKEN_FILE = file;
+	process.env.LEDGER_UPDATE_API = apiBase;
+	delete process.env.LEDGER_GITHUB_TOKEN;
+	t.after(async () => {
+		for (const [k, v] of [["LEDGER_GITHUB_TOKEN_FILE", before.file], ["LEDGER_UPDATE_API", before.api], ["LEDGER_GITHUB_TOKEN", before.env]] as const) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+		await rm(dir, { recursive: true, force: true });
+	});
+	return file;
+}
+
+test("updater: a private repository asks for a token, then installs with the one saved on the page", async (t) => {
+	const f = await fakeWorld(t);
+	const tokenFile = await withTokenFile(t, f.apiBase);
+	f.private = true;
+	await f.setLatest("v0.7.0", { server: "v0.6.0" });
+
+	await requestRunNow(f.dirs);
+	await runUpdater(opts(f, "v0.6.0", Date.now()));
+	let st = (await readStatus(f.dirs))!;
+	assert.equal(st.state, "error");
+	assert.match(st.message, /private: save a read-only GitHub token on the Updates page/);
+	assert.equal(st.github_token, "none");
+
+	await requestGithubToken(f.dirs, GOOD_TOKEN);
+	assert.equal(await githubTokenPending(f.dirs), true);
+	assert.equal((await stat(path.join(f.dirs.config, "github-token"))).mode & 0o777, 0o600);
+	const out = await runUpdater(opts(f, "v0.6.0", Date.now()));
+	assert.equal(out.installed, "v0.7.0");
+	assert.equal(await githubTokenPending(f.dirs), false);
+	assert.equal((await readFile(tokenFile, "utf8")).trim(), GOOD_TOKEN);
+	assert.equal((await stat(tokenFile)).mode & 0o777, 0o600);
+	st = (await readStatus(f.dirs))!;
+	assert.equal(st.github_token, "saved");
+	assert.match(st.message, /^GitHub token saved\. Installed v0\.7\.0/);
+	assert.doesNotMatch(await readFile(path.join(f.dirs.status, "status.json"), "utf8"), new RegExp(GOOD_TOKEN));
+	// The token went to the API only, never to the signed download address it redirects to.
+	assert.deepEqual(f.leaks, []);
+
+	await requestGithubToken(f.dirs, "clear");
+	await runUpdater(opts(f, "v0.7.0", Date.now()));
+	await assert.rejects(stat(tokenFile));
+	st = (await readStatus(f.dirs))!;
+	assert.equal(st.github_token, "none");
+	assert.match(st.message, /^GitHub token removed\./);
+});
+
+test("updater: a refused token says so; something that isn't a token, or a link, is not kept", async (t) => {
+	const f = await fakeWorld(t);
+	const tokenFile = await withTokenFile(t, f.apiBase);
+	f.private = true;
+	await f.setLatest("v0.7.0");
+
+	await requestGithubToken(f.dirs, "ghp_" + "b".repeat(36));
+	await runUpdater(opts(f, "v0.6.0", Date.now()));
+	assert.match((await readStatus(f.dirs))!.message, /refused the saved GitHub token/);
+
+	for (const junk of ["not a token", "short", "github_pat_aaaaaaaaaaaaaaaaaaaaaaaa;id"]) {
+		await rm(tokenFile, { force: true });
+		await requestGithubToken(f.dirs, junk);
+		await runUpdater(opts(f, "v0.6.0", Date.now()));
+		await assert.rejects(stat(tokenFile));
+		assert.match((await readStatus(f.dirs))!.message, /was not saved/);
+	}
+
+	const secret = path.join(f.cacheDir, "secret");
+	await writeFile(secret, GOOD_TOKEN + "\n");
+	await symlink(secret, path.join(f.dirs.config, "github-token"));
+	assert.equal(await takeGithubToken(f.dirs, tokenFile), "That GitHub token was not saved: it doesn't look like one. ");
+	await assert.rejects(stat(tokenFile));
+	assert.equal(await githubTokenPending(f.dirs), false);
 });

@@ -2215,6 +2215,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/system/update/token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Hand the updater a read-only GitHub token, or forget it
+         * @description Needed once Ledger's repository is private: a fine-grained token with
+         *     Contents read-only access to that repository only. The root updater
+         *     moves it into a file only it can read (the app can't read it back),
+         *     then checks for updates with it. `{ "clear": true }` removes it.
+         *     `status.github_token` says whether one is saved.
+         */
+        put: operations["putUpdateToken"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/system/update/check": {
         parameters: {
             query?: never;
@@ -3413,6 +3437,11 @@ export interface components {
             installed_version: string | null;
             /** Format: date-time */
             last_scheduled_for: string | null;
+            /**
+             * @description Whether the updater has a GitHub token; null before it said
+             * @enum {string|null}
+             */
+            github_token?: "saved" | "none" | null;
         };
         UpdateInfo: {
             /** @example v0.6.0 */
@@ -3434,6 +3463,8 @@ export interface components {
             schedule: components["schemas"]["UpdateSchedule"];
             /** Format: date-time */
             next_run_at: string | null;
+            /** @description A token saved on the Updates page is waiting for the updater */
+            github_token_pending: boolean;
             /** @description Null until the updater has run once */
             status: components["schemas"]["UpdateStatus"] | null;
             /** @description Null when this server is not behind Ledger's Caddy (deploy/ledger-tls) */
@@ -8377,6 +8408,37 @@ export interface operations {
         responses: {
             /** @description Saved */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateInfo"];
+                };
+            };
+            409: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    putUpdateToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @example github_pat_11ABC... */
+                    token?: string;
+                    clear?: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description Handed to the updater */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -2,7 +2,8 @@
 # The app writes run-now when you press "Check for updates now", and
 # modules-run-now when you add or remove a module, and orgs-run-now when an
 # organization's books need a database, and restore-run-now when you restore
-# from a backup, and reboot-now when you press "Reboot now".
+# from a backup, and reboot-now when you press "Reboot now", and
+# github-token when you save a GitHub token on the Updates page.
 [Unit]
 Description=Run a Ledger update check when the app requests one
 
@@ -12,6 +13,7 @@ PathExists=/var/lib/ledger/update-config/modules-run-now
 PathExists=/var/lib/ledger/update-config/orgs-run-now
 PathExists=/var/lib/ledger/update-config/restore-run-now
 PathExists=/var/lib/ledger/update-config/reboot-now
+PathExists=/var/lib/ledger/update-config/github-token
 Unit=ledger-update.service
 
 [Install]

@@ -125,6 +125,25 @@
 		}
 	}
 
+	// A read-only GitHub token, for when the repository is private. The updater keeps it; the page never sees it again.
+	let tokenInput = $state('');
+	let tokenError = $state<unknown>(null);
+	const tokenState = $derived(info.github_token_pending ? 'pending' : (info.status?.github_token ?? null));
+	async function saveToken(e: SubmitEvent | null, clear = false) {
+		e?.preventDefault();
+		tokenError = null;
+		busy = true;
+		try {
+			info = unwrap(await api().PUT('/system/update/token', { body: clear ? { clear: true } : { token: tokenInput } }));
+			tokenInput = '';
+			poll();
+		} catch (err) {
+			tokenError = err;
+		} finally {
+			busy = false;
+		}
+	}
+
 	async function checkNow() {
 		error = null;
 		busy = true;
@@ -201,6 +220,28 @@
 		{/if}
 	{/if}
 </div>
+
+{#if info.updater_installed}
+	<form class="card" onsubmit={(e) => saveToken(e)} style="max-width:640px">
+		<h2 style="margin-top:0">GitHub token</h2>
+		<p class="small">
+			Needed once <a href="https://github.com/{info.repo.current}" target="_blank" rel="noreferrer">{info.repo.current}</a> is private:
+			a fine-grained token with <strong>Contents: Read-only</strong> access to that repository only. The updater keeps it where only it
+			can read it, and checks for updates with it as soon as it's saved.
+		</p>
+		<p class="small">
+			{#if tokenState === 'pending'}Handing the token to the updater…
+			{:else if tokenState === 'saved'}<span class="badge ok">Saved</span> A token is saved.
+			{:else}No token is saved.{/if}
+		</p>
+		<ErrorNotice error={tokenError} />
+		<div class="repo-edit">
+			<input type="password" bind:value={tokenInput} required autocomplete="off" spellcheck="false" aria-label="GitHub token" placeholder="github_pat_…" />
+			<button class="primary" disabled={busy || !tokenInput.trim()}>Save token</button>
+			{#if tokenState === 'saved'}<button type="button" onclick={() => saveToken(null, true)} disabled={busy}>Remove</button>{/if}
+		</div>
+	</form>
+{/if}
 
 {#if info.https}
 	<div class="card" style="max-width:640px">

@@ -65,6 +65,8 @@ import {
 	readStatus,
 	requestReboot,
 	requestRunNow,
+	requestGithubToken,
+	githubTokenPending,
 	updaterInstalled,
 	validateSchedule,
 	writeSchedule,
@@ -158,7 +160,7 @@ import { preReconcile, reconcileFromStatement, keepReading } from "./statement-r
 import { addDocument, deleteDocument, documentFolders, DOCUMENT_KINDS, DOCUMENT_ORIGINS, getDocument, listDocuments, MAX_DOCUMENT_BYTES, openDocument, updateDocument, type DocumentKind, type DocumentOrigin } from "./documents.ts";
 import { clearExtraction, getExtraction, listDocumentTags, removeDocumentTag, removeDocumentTags, setDocumentTag, setDocumentTags } from "./document-tags.ts";
 import { MAX_MODULES, normalizeRepo, readDesired, readModuleResults, requestModuleSync, writeDesired, compatible, type DesiredModule } from "./modules.ts";
-import { fetchManifest, githubApi, latestModuleRelease, repoIdentity } from "./github.ts";
+import { fetchManifest, githubApi, latestModuleRelease, repoIdentity, TOKEN_RE } from "./github.ts";
 
 const MAX_BODY_BYTES = 1 << 20; // 1 MiB for JSON
 /** One piece of an uploaded dump file (the page sends 4 MiB pieces). */
@@ -2237,6 +2239,7 @@ async function updateInfo(c: Ctx) {
 		schedule,
 		next_run_at: next === null ? null : new Date(next).toISOString(),
 		status: await readStatus(c.app.update),
+		github_token_pending: await githubTokenPending(c.app.update),
 		https: tlsInfo(),
 	};
 }
@@ -2300,6 +2303,29 @@ async function handleCheckUpdate(c: Ctx): Promise<void> {
 	await requireNoUpdateRunning(c);
 	await requestRunNow(c.app.update);
 	writeJSON(c.res, 202, await updateInfo(c));
+}
+
+/**
+ * Hands a read-only GitHub token (needed once Ledger's repository is
+ * private) to the root updater, or { clear: true } to forget it. The updater
+ * keeps it where the app can't read it back, then checks for updates with it.
+ */
+async function handlePutUpdateToken(c: Ctx): Promise<void> {
+	const { token, clear } = await decodeBody(c, true, decodeTokenBody);
+	await requireUpdater(c);
+	if (!clear && !TOKEN_RE.test(token)) {
+		const err = new ValidationError();
+		err.add("token", "must be a GitHub token (github_pat_... or ghp_...)");
+		err.throwIfAny();
+	}
+	await requestGithubToken(c.app.update, clear ? "clear" : token);
+	writeJSON(c.res, 202, await updateInfo(c));
+}
+
+function decodeTokenBody(v: unknown): { token: string; clear: boolean } {
+	const o = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
+	for (const k of Object.keys(o)) if (k !== "token" && k !== "clear") throw new DecodeError(`json: unknown field ${JSON.stringify(k)}`);
+	return { token: typeof o.token === "string" ? o.token.trim() : "", clear: o.clear === true };
 }
 
 /** Reboots the container: the root updater does it within seconds (ledger-update.path). */
@@ -2779,6 +2805,7 @@ const ROUTES: Route[] = [
 	route("POST", "/system/update/check", "server", handleCheckUpdate),
 	route("POST", "/system/update/reboot", "server", handleRebootServer),
 	route("PUT", "/system/update/repo", "server", handlePutUpdateRepo),
+	route("PUT", "/system/update/token", "server", handlePutUpdateToken),
 
 	route("GET", "/modules", true, handleListModules),
 	route("POST", "/modules", "server", handleAddModule),

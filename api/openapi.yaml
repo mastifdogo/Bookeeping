@@ -3373,6 +3373,37 @@ paths:
         '422': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }
 
+  /system/update/token:
+    put:
+      tags: [System]
+      operationId: putUpdateToken
+      summary: Hand the updater a read-only GitHub token, or forget it
+      description: |
+        Needed once Ledger's repository is private: a fine-grained token with
+        Contents read-only access to that repository only. The root updater
+        moves it into a file only it can read (the app can't read it back),
+        then checks for updates with it. `{ "clear": true }` removes it.
+        `status.github_token` says whether one is saved.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                token: { type: string, example: github_pat_11ABC... }
+                clear: { type: boolean }
+      responses:
+        '202':
+          description: Handed to the updater
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UpdateInfo' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+
   /system/update/check:
     post:
       tags: [System]
@@ -4775,9 +4806,10 @@ components:
         latest_version: { type: string, nullable: true, description: Latest release on GitHub at the last check }
         installed_version: { type: string, nullable: true, description: Set when the last run installed a release }
         last_scheduled_for: { type: string, format: date-time, nullable: true }
+        github_token: { type: string, enum: [saved, none], nullable: true, description: Whether the updater has a GitHub token; null before it said }
     UpdateInfo:
       type: object
-      required: [current_version, server_version, updater_installed, repo, schedule, next_run_at, status, https]
+      required: [current_version, server_version, updater_installed, repo, schedule, next_run_at, status, github_token_pending, https]
       properties:
         current_version: { type: string, example: v0.6.0 }
         server_version:
@@ -4794,6 +4826,7 @@ components:
         updater_installed: { type: boolean, description: False when the server was not installed from a release }
         schedule: { $ref: '#/components/schemas/UpdateSchedule' }
         next_run_at: { type: string, format: date-time, nullable: true }
+        github_token_pending: { type: boolean, description: A token saved on the Updates page is waiting for the updater }
         status:
           type: object
           allOf: [{ $ref: '#/components/schemas/UpdateStatus' }]

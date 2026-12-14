@@ -81,14 +81,38 @@ troubleshooting.
 If you prefer the Proxmox GUI, or want to create several containers, use a
 **CT template** with Ledger and PostgreSQL already installed.
 
-**Download it** from the [LXC template release](https://github.com/mastifdogo/Bookeeping/releases/tag/lxc-template).
-On the Proxmox host:
+**Download it** from the [LXC template release](https://github.com/mastifdogo/Bookeeping/releases/tag/lxc-template),
+on the Proxmox host. With the repository private, the template has no public link: the
+download needs a GitHub token. Make one at
+<https://github.com/settings/personal-access-tokens/new>: a **fine-grained**
+token, *Only select repositories* → `mastifdogo/Bookeeping`, *Repository permissions* →
+**Contents: Read-only**, nothing else. The same token goes into the
+container afterwards, so it can update itself. Keep it somewhere safe
+(GitHub shows it once).
+
+```bash
+read -rs GITHUB_TOKEN && export GITHUB_TOKEN     # paste the token, then Enter
+curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github.raw" \
+  -o pve-template.sh https://api.github.com/repos/mastifdogo/Bookeeping/contents/deploy/pve-template.sh
+sh pve-template.sh download
+```
+
+It saves `/var/lib/vz/template/cache/debian-13-ledger_amd64.tar.zst` after
+checking it against the release's `SHA256SUMS`. (While the repository is
+still public, `wget` of
+`https://github.com/mastifdogo/Bookeeping/releases/download/lxc-template/debian-13-ledger_amd64.tar.zst`
+works too.)
+
+After `pct create` (or creating it in the GUI from that template), and
+before its first start:
 
 ```sh
-cd /var/lib/vz/template/cache
-wget https://github.com/mastifdogo/Bookeeping/releases/download/lxc-template/debian-13-ledger_amd64.tar.zst
-sha256sum debian-13-ledger_amd64.tar.zst     # compare with SHA256SUMS on that release
+sh pve-template.sh token <ctid>
 ```
+
+It writes the token to `/etc/ledger/github-token` inside the container
+(root-only), so first boot can install the newest release. Without it the
+container still starts, and **Settings → Updates** says to save a token there.
 
 The template is **not rebuilt for every Ledger release**: it keeps the same
 name and URL, and a container made from it installs the latest Ledger release
@@ -717,6 +741,18 @@ next slot. The updater needs outbound HTTPS to `api.github.com` and
 GitHub's download hosts (`*.githubusercontent.com`). Its log is in
 `journalctl -u ledger-update`.
 
+**A private repository** needs a GitHub token. Under Settings → Updates →
+**GitHub token**, save a fine-grained token with **Contents: Read-only** on
+`mastifdogo/Bookeeping` only. The page hands it to the updater, which keeps it
+in `/etc/ledger/github-token` (root, 0600: the app can't read it back), sends
+it only to `api.github.com`, downloads releases through the API, and checks
+for updates with it straight away. **Remove** forgets it. When it expires
+the page says GitHub refused it: save a new one. `LEDGER_GITHUB_TOKEN` in
+`ledger.env` still works, and is used when no token is saved on the page.
+Modules in other private repositories need a token that can read those
+too; it is only used by the updater, so **Preview** on the Modules page
+can't see a private module.
+
 The web app never installs anything itself. It only writes the schedule
 and "check now" and "reboot now" requests; the root service validates them and installs
 only official releases from the configured repository.
@@ -763,7 +799,8 @@ organization stays "being created" until the next `ledger update run`.
 | "cross-origin request rejected" (403) behind a proxy | The proxy rewrites `Host`. Pass the original host through. |
 | Settings → Updates says updates aren't set up | The server was installed without `deploy/install.sh` 0.6+; run it from a current release. |
 | Update failed: GitHub answered 403 | GitHub's rate limit for unauthenticated requests (60 per hour per IP); it clears within an hour. |
-| "GitHub answered 403" when checking for updates or adding a module | GitHub allows a server's address 60 requests an hour without a token, and every check of Ledger and of each module uses some. Wait for the time the message gives, or add `LEDGER_GITHUB_TOKEN=<a GitHub token>` to `/etc/ledger/ledger.env` (no permissions needed for public repositories) and `systemctl restart ledger`: the limit becomes 5,000. |
+| "GitHub answered 403" when checking for updates or adding a module | GitHub allows a server's address 60 requests an hour without a token, and every check of Ledger and of each module uses some. Wait for the time the message gives, or save a GitHub token under Settings → Updates (or add `LEDGER_GITHUB_TOKEN=<a GitHub token>` to `/etc/ledger/ledger.env` and `systemctl restart ledger`): the limit becomes 5,000. |
+| "has no published release, or it is private" | The repository is private and no token is saved: save one under Settings → Updates → **GitHub token** (fine-grained, Contents: Read-only on the repository). |
 | Forgot the only password | `ledger-user passwd <name>` as root in the container. |
 | The container's console goes back to `login:` without asking for a password | Templates from Ledger 0.18.0 to 0.19.1 lack the login program. On the Proxmox host: `pct enter <ctid>`, then `apt update && apt install -y login`. Ledger itself is not affected. |
 | `JavaScript heap out of memory` in the log | Raise `LEDGER_MAX_HEAP_MB` in `ledger.env` (keep it well below `MemoryMax=256M`) and restart. |

@@ -1,6 +1,7 @@
 // Small GitHub REST helpers for modules (used by the app's preview and the
 // root installer). LEDGER_UPDATE_API overrides the API base (tests).
 
+import { readFileSync } from "node:fs";
 import { validateManifest, type ModuleManifest } from "./modules.ts";
 
 export function githubApi(): string {
@@ -8,13 +9,39 @@ export function githubApi(): string {
 }
 
 const TAG_RE = /^[A-Za-z0-9._-]{1,100}$/;
+export const TOKEN_RE = /^[A-Za-z0-9_]{20,255}$/;
+
+/**
+ * Where the root updater keeps the read-only token saved on the Updates page
+ * (root, 0600: the app can't read it back). LEDGER_GITHUB_TOKEN_FILE overrides it (tests).
+ */
+export function githubTokenFile(): string {
+	return process.env.LEDGER_GITHUB_TOKEN_FILE || "/etc/ledger/github-token";
+}
+
+/**
+ * The GitHub token: the one saved on the Updates page (readable by root
+ * only, so the updater has it and the app's process doesn't), else
+ * LEDGER_GITHUB_TOKEN in ledger.env. Empty when there is none or it doesn't
+ * look like a token.
+ */
+export function githubToken(): string {
+	let t = "";
+	try {
+		t = readFileSync(githubTokenFile(), "utf8").split("\n")[0].trim();
+	} catch {
+		// none saved, or this is the app's own process, which may not read it
+	}
+	if (!TOKEN_RE.test(t)) t = (process.env.LEDGER_GITHUB_TOKEN ?? "").trim();
+	return TOKEN_RE.test(t) ? t : "";
+}
 
 /**
  * Headers for a request to GitHub. Without a token GitHub allows a server's
  * address 60 requests an hour, which checking Ledger and a handful of
- * modules a few times uses up; LEDGER_GITHUB_TOKEN in ledger.env (any
- * GitHub token, no permissions needed for public repositories) raises it to
- * 5,000 and is only ever sent to GitHub's own hosts.
+ * modules a few times uses up, and a private repository can't be read at
+ * all. A token (githubToken) raises the limit to 5,000, reads a private
+ * repository it was given access to, and is only ever sent to GitHub's API host.
  */
 export function githubHeaders(url: string, userAgent = "ledger"): Record<string, string> {
 	const h: Record<string, string> = { "User-Agent": userAgent };
@@ -25,9 +52,9 @@ export function githubHeaders(url: string, userAgent = "ledger"): Record<string,
 		// not a URL: no token
 	}
 	if (host === "api.github.com") h.Accept = "application/vnd.github+json";
-	const token = (process.env.LEDGER_GITHUB_TOKEN ?? "").trim();
+	const token = githubToken();
 	const base = new URL(githubApi()).hostname;
-	if (token && /^[A-Za-z0-9_]{20,255}$/.test(token) && (host === base || host === "api.github.com")) h.Authorization = `Bearer ${token}`;
+	if (token && (host === base || host === "api.github.com")) h.Authorization = `Bearer ${token}`;
 	return h;
 }
 
@@ -39,13 +66,13 @@ export function githubProblem(res: Response): string {
 	if ((res.status === 403 || res.status === 429) && (remaining === "0" || retry > 0 || !res.headers.has("x-ratelimit-remaining"))) {
 		const when = reset > 0 ? new Date(reset * 1000) : retry > 0 ? new Date(Date.now() + retry * 1000) : null;
 		const at = when ? ` Try again after ${when.toISOString().slice(11, 16)} UTC.` : " Try again in an hour.";
-		const tokenSet = (process.env.LEDGER_GITHUB_TOKEN ?? "").trim() !== "";
+		const tokenSet = githubToken() !== "";
 		return (
 			`GitHub's hourly limit for this server's internet address is used up (GitHub answered ${res.status}).${at}` +
-			(tokenSet ? "" : " To raise the limit from 60 to 5,000 requests an hour, add LEDGER_GITHUB_TOKEN=<a GitHub token> to /etc/ledger/ledger.env and restart Ledger.")
+			(tokenSet ? "" : " To raise the limit from 60 to 5,000 requests an hour, save a GitHub token on the Updates page (or add LEDGER_GITHUB_TOKEN=<a GitHub token> to /etc/ledger/ledger.env and restart Ledger).")
 		);
 	}
-	if (res.status === 401) return "GitHub refused the token in LEDGER_GITHUB_TOKEN (GitHub answered 401): it may have expired";
+	if (res.status === 401) return "GitHub refused the saved GitHub token (GitHub answered 401): it may have expired or been deleted; save a new one on the Updates page";
 	return `GitHub answered ${res.status}`;
 }
 
