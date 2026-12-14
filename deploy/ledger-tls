@@ -1,4 +1,6 @@
 #!/bin/sh
+# Names are lists split on spaces on purpose (none can contain one):
+# shellcheck disable=SC2046,SC2086
 # HTTPS for the container, the way DMS does it. Installed as
 # /usr/local/sbin/ledger-tls. Caddy (Debian's package) listens on 80 and 443
 # and passes requests to the app on 127.0.0.1. Its certificates come from
@@ -285,10 +287,10 @@ fingerprint)
 	;;
 url)
 	first=$(names | awk '{ print $1 }')
-	echo "https://${first:-<this container's address>}/"
+	echo "https://${first:-<address>}/"
 	;;
 *)
-	sed -n '9,17p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '11,19p' "$0" | sed 's/^# \{0,1\}//'
 	exit 2
 	;;
 esac
