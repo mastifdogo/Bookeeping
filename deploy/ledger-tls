@@ -27,6 +27,9 @@ ENV_FILE=${TLS_ENV_FILE:-/etc/$APP/$APP.env}
 # The env variable that holds the app's listen address, and its port.
 APP_ADDR_KEY=${TLS_APP_ADDR_KEY:-HTTP_ADDR}
 APP_PORT=${TLS_APP_PORT:-8080}
+# For an app that keeps its host and port apart (HOST=..., PORT=8787): the
+# variable holding the host, set to 127.0.0.1; APP_ADDR_KEY is then PORT.
+APP_HOST_KEY=${TLS_APP_HOST_KEY:-}
 CADDY_DIR=${TLS_CADDY_DIR:-/etc/caddy/$APP}
 CADDYFILE=$CADDY_DIR/Caddyfile
 ROOT_COPY=$CADDY_DIR/root.crt
@@ -243,8 +246,12 @@ setup)
 	[ -n "$current" ] || current=$(detect_names)
 	write yes $current
 	# The app answers only Caddy from now on.
-	addr=$(env_get "$APP_ADDR_KEY")
-	case $addr in 127.0.0.1:*) ;; *) env_set "$APP_ADDR_KEY" "127.0.0.1:$(app_port)" ;; esac
+	if [ -n "$APP_HOST_KEY" ]; then
+		[ "$(env_get "$APP_HOST_KEY")" = 127.0.0.1 ] || env_set "$APP_HOST_KEY" 127.0.0.1
+	else
+		addr=$(env_get "$APP_ADDR_KEY")
+		case $addr in 127.0.0.1:*) ;; *) env_set "$APP_ADDR_KEY" "127.0.0.1:$(app_port)" ;; esac
+	fi
 	echo "names: $(names)"
 	echo "root SHA-256 $(fingerprint)"
 	;;
