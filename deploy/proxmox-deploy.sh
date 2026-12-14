@@ -293,7 +293,7 @@ if [ "$UPGRADE" -eq 1 ]; then
 	log "restarting"
 	ct systemctl restart ledger
 	wait_healthy
-	log "upgrade complete: http://$(ct_ip):$PORT/"
+	log "upgrade complete: https://$(ct_ip)/"
 	exit 0
 fi
 
@@ -418,8 +418,10 @@ log "creating the database"
 ct sh /usr/local/share/ledger/setup-db.sh
 
 if [ "$PORT" != 8080 ]; then
-	log "setting HTTP port $PORT"
-	ct sed -i "s/^HTTP_ADDR=.*/HTTP_ADDR=:$PORT/" /etc/ledger/ledger.env
+	# Ledger's own port, behind Caddy on this machine; visitors use 443.
+	log "setting Ledger's internal port $PORT"
+	ct sed -i "s/^HTTP_ADDR=.*/HTTP_ADDR=127.0.0.1:$PORT/" /etc/ledger/ledger.env
+	ct ledger-tls setup >/dev/null
 fi
 
 log "creating admin user '$ADMIN_USER'"
@@ -431,7 +433,7 @@ must_change=""
 ct_sh "ledger-user add '$ADMIN_USER' --password-stdin $must_change </root/.ledger-admin-pw; rc=\$?; rm -f /root/.ledger-admin-pw; exit \$rc"
 
 log "starting Ledger, its backup schedule and updater"
-ct systemctl enable --now ledger ledger-backup.timer ledger-update.timer ledger-update.path
+ct systemctl enable --now ledger ledger-backup.timer ledger-update.timer ledger-update.path caddy
 wait_healthy
 
 # Check the share is writable by the service (exports, uploads, modules' files).
@@ -445,7 +447,9 @@ cat <<EOF
 
 $(printf '\033[1;32m')Ledger is running.$(printf '\033[0m')
 
-  URL:        http://${ip:-<container-ip>}:$PORT/
+  URL:        https://${ip:-<container-ip>}/
+  Root cert:  http://${ip:-<container-ip>}/ca.crt   install it on each device after checking
+              its SHA-256: $(ct ledger-tls fingerprint 2>/dev/null || echo "pct exec $CTID -- ledger-tls fingerprint")
   Username:   $ADMIN_USER
 EOF
 if [ -n "${generated_password:-}" ]; then

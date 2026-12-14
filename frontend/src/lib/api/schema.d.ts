@@ -3436,6 +3436,16 @@ export interface components {
             next_run_at: string | null;
             /** @description Null until the updater has run once */
             status: components["schemas"]["UpdateStatus"] | null;
+            /** @description Null when this server is not behind Ledger's Caddy (deploy/ledger-tls) */
+            https: {
+                /**
+                 * @description SHA-256 fingerprint of the container's root certificate, which devices trust (served at http://<name>/ca.crt)
+                 * @example 3B:9F:...:A1
+                 */
+                root_sha256: string;
+                /** @description Names and addresses the certificate covers */
+                names: string[];
+            } | null;
         };
         ModuleRepo: {
             /**

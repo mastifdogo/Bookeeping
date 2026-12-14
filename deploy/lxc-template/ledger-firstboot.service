@@ -1,10 +1,10 @@
 # /etc/systemd/system/ledger-firstboot.service — runs once per container.
 [Unit]
-Description=Ledger first-boot setup (database, admin user)
+Description=Ledger first-boot setup (database, admin user, HTTPS)
 ConditionPathExists=!/var/lib/ledger/provisioned
 Wants=network-online.target
 After=network-online.target local-fs.target postgresql.service
-Before=ledger.service
+Before=ledger.service caddy.service
 
 [Service]
 Type=oneshot

@@ -639,6 +639,7 @@ test("update settings API", async (t) => {
 	expectStatus(r, 200);
 	assert.equal(r.json().updater_installed, false);
 	assert.equal(r.json().status, null);
+	assert.equal(r.json().https, null);
 	expectStatus(await call("POST", "/system/update/check"), 409);
 	expectStatus(await call("POST", "/system/update/reboot"), 409);
 

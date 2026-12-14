@@ -8,6 +8,8 @@
 #     /etc/ledger/ledger.env
 #   - an `admin` login with a generated password, written to the root-only
 #     /root/ledger-admin-password and replaced at the first sign-in
+#   - HTTPS: Caddy's certificate authority and a certificate for the
+#     container's names (ledger-tls setup)
 # and then asks the updater to install the latest Ledger release, so a
 # template built for an older release still starts on the current version.
 # Safe to re-run: it stops at once if /var/lib/ledger/provisioned exists.
@@ -74,29 +76,17 @@ if ! runuser -u ledger -- sh -c "touch $CSV_DIR/.write-test && rm $CSV_DIR/.writ
 	log "         (see docs/DEPLOYMENT.md, step 3)."
 fi
 
-# Above the console's login prompt, so nobody has to log in to find the web
-# page. agetty replaces \4 with the container's IPv4 address each time it
-# draws the prompt.
-cat >/etc/issue <<'ISSUE'
-Debian GNU/Linux \n \l
+# HTTPS: the certificate's names (hostname, <hostname>.lan, its addresses),
+# Caddy's configuration and this container's own certificate authority, made
+# here and never in the template. Ledger moves to 127.0.0.1; Caddy, which
+# starts after this, answers on ports 80 and 443.
+log "setting up HTTPS"
+ledger-tls setup
+[ -s /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt ] || { log "Caddy did not create its certificate authority"; exit 1; }
 
-  Ledger: open http://\4:8080/ in a web browser
-
-ISSUE
-
-cat >/etc/motd <<MOTD
-
-  Ledger double-entry accounting
-  ------------------------------
-  Web UI:     http://<this container's IP>:8080/   (hostname -I)
-  Login:      $ADMIN_USER / the password in $PW_FILE the first time;
-              you then choose your own password or 4-digit passcode
-  Forgotten:  ledger-user passwd $ADMIN_USER
-  Users:      ledger-user add|passwd|disable|enable|list
-  Logs:       journalctl -u ledger -f
-  CSV files:  $CSV_DIR   (bind-mount your TrueNAS share here)
-
-MOTD
+# Where Ledger is, and the root's fingerprint, in /etc/motd and above the
+# console's login prompt, so nobody has to log in to find the web page.
+LEDGER_ADMIN_USER="$ADMIN_USER" CSV_DIR="$CSV_DIR" sh /usr/local/share/ledger/motd.sh
 
 # The template is rebuilt only when the container itself changes, so the
 # Ledger inside it may be older than the latest release: ask the updater
@@ -112,4 +102,4 @@ fi
 
 mkdir -p "$(dirname "$STATE")"
 date -u +%Y-%m-%dT%H:%M:%SZ >"$STATE"
-log "done: sign in as '$ADMIN_USER' with the password in $PW_FILE; a new one is chosen at the first sign-in"
+log "done: open $(ledger-tls url), sign in as '$ADMIN_USER' with the password in $PW_FILE; a new one is chosen at the first sign-in"

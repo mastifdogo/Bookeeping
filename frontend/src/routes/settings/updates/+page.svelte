@@ -202,6 +202,21 @@
 	{/if}
 </div>
 
+{#if info.https}
+	<div class="card" style="max-width:640px">
+		<h2 style="margin-top:0">HTTPS certificate</h2>
+		<p class="small">
+			This server's certificate comes from a certificate authority made in this container. Install its root once on each
+			device that opens Ledger: download <a href="http://{info.https.names[0] ?? location.hostname}/ca.crt">http://{info.https.names[0] ?? location.hostname}/ca.crt</a>,
+			check that its SHA-256 fingerprint is the one on the container's console, and add it as a trusted root.
+		</p>
+		<p class="small">SHA-256: <code class="fingerprint">{info.https.root_sha256}</code></p>
+		<p class="muted small">
+			Covers: {info.https.names.join(', ')}. Add a name on the console with <code>ledger-tls add-name NAME</code>.
+		</p>
+	</div>
+{/if}
+
 <form class="card" onsubmit={save} style="max-width:640px">
 	<h2 style="margin-top:0">Schedule</h2>
 	{#if saved}<div class="notice ok">Schedule saved.</div>{/if}
@@ -267,5 +282,8 @@
 		color: var(--accent);
 		cursor: pointer;
 		font: inherit;
+	}
+	.fingerprint {
+		word-break: break-all;
 	}
 </style>

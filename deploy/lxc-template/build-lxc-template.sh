@@ -108,20 +108,23 @@ done
 #   console returns to "login:" without asking for a password.
 #   ifupdown, isc-dhcp-client: Proxmox configures Debian guests through
 #   /etc/network/interfaces.
+#   caddy: HTTPS in front of Ledger (deploy/ledger-tls); openssl prints the
+#   root certificate's fingerprint.
 packages=(
 	systemd-sysv dbus login iproute2 iputils-ping ifupdown isc-dhcp-client openssh-server
-	ca-certificates curl less nano procps tzdata debian-archive-keyring
+	ca-certificates curl less nano procps tzdata debian-archive-keyring caddy openssl
 )
 # PostgreSQL 18, from the PostgreSQL project's repository (installed inside
 # the image below): Debian's own is older (13 has 17, 12 has 15).
 PG_VERSION=18
 # Units enabled in the image, and checked to be.
-UNITS=(ledger-firstboot.service ledger.service ledger-backup.timer ledger-update.timer ledger-update.path)
+UNITS=(ledger-firstboot.service ledger.service caddy.service ledger-backup.timer ledger-update.timer ledger-update.path)
 # Files that must exist in the finished image; the build fails if one is missing.
 REQUIRE=(
 	usr/bin/login sbin/init usr/local/bin/ledger usr/local/lib/ledger/node usr/local/sbin/ledger-user
 	usr/local/sbin/ledger-firstboot usr/local/share/ledger/setup-db.sh "usr/lib/postgresql/$PG_VERSION/bin/postgres"
-	etc/ssl/certs/ca-certificates.crt
+	etc/ssl/certs/ca-certificates.crt usr/bin/caddy usr/bin/openssl usr/local/sbin/ledger-tls
+	etc/systemd/system/caddy.service.d/ledger.conf
 )
 # Run inside the finished image as the ledger user: the bundled Node.js loads
 # Ledger's program and answers with the update command's usage text. Catches
@@ -190,6 +193,8 @@ for c in "\$root"/etc/postgresql/*/main; do
 	in_root pg_dropcluster "\$(basename "\$(dirname "\$c")")" main
 done
 
+# Debian's sample Caddyfile (a welcome page on port 80) is not used: the unit
+# reads /etc/caddy/ledger/Caddyfile, written at first boot.
 cat >"\$root/etc/motd" <<'MOTD'
 
   Ledger: first-boot setup has not finished yet.
@@ -202,6 +207,18 @@ for f in ${REQUIRE[*]}; do need "\$f"; done
 for u in ${UNITS[*]}; do
 	in_root systemctl is-enabled "\$u" >/dev/null || { echo "\$u is not enabled in the image" >&2; exit 1; }
 done
+# HTTPS: Caddy may open 80 and 443 as its own user, and no certificate
+# authority is in the image. Running caddy, even "caddy validate", creates
+# one: nothing in the build may do that (first boot does, in each container).
+[ "\$(in_root id -un caddy)" = caddy ] || { echo "the image has no caddy user" >&2; exit 1; }
+in_root sh -c 'grep -q "^AmbientCapabilities=.*CAP_NET_BIND_SERVICE" /usr/lib/systemd/system/caddy.service /lib/systemd/system/caddy.service 2>/dev/null' ||
+	{ echo "caddy.service does not grant CAP_NET_BIND_SERVICE" >&2; exit 1; }
+for d in var/lib/caddy/.local var/lib/caddy/.config root/.local/share/caddy root/.config/caddy; do
+	[ ! -e "\$root/\$d" ] || { echo "the image contains Caddy data (/\$d): a certificate authority must never be built in" >&2; exit 1; }
+done
+if find "\$root/var/lib/caddy" "\$root/root" "\$root/etc/caddy" \\( -name '*.key' -o -name 'root.crt' -o -name 'intermediate.crt' \\) 2>/dev/null | grep -q .; then
+	echo "the image contains certificate or key files under /var/lib/caddy, /root or /etc/caddy" >&2; exit 1
+fi
 # And that it runs: the same binary, user and libraries the container will have.
 in_root runuser -u ledger -- sh -c "cd /tmp && $SMOKE_TEST" || { echo "the smoke test failed inside the image" >&2; exit 1; }
 

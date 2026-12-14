@@ -62,7 +62,7 @@ Common options (`--help` lists them all):
 | `--ip CIDR --gateway IP` | static address, e.g. `192.168.1.50/24` | DHCP |
 | `--vlan TAG`, `--bridge NAME`, `--nameserver IP` | network | `vmbr0` |
 | `--cores N --memory MB --disk GB --storage NAME` | sizing | 1, 512, 4, `local-lvm` |
-| `--port N` | web port | `8080` |
+| `--port N` | Ledger's own port, behind Caddy (visitors use 443) | `8080` |
 | `--admin-user NAME` | first login user | `admin` |
 | `--admin-password-file FILE` | use this password instead of generating one | generated |
 | `--ssh-keys FILE` | authorized_keys for root in the container | none |
@@ -302,7 +302,7 @@ CSV_DIR=./csv ./out/bin/ledger      # http://localhost:8080
 | Variable        | Default          |
 |-----------------|------------------|
 | `DATABASE_URL`  | required         |
-| `HTTP_ADDR`     | `:8080`          |
+| `HTTP_ADDR`     | `:8080` (`127.0.0.1:8080` in a container, behind Caddy) |
 | `CSV_DIR`       | `/app/csv_data`  |
 | `DB_MAX_CONNS`  | `4`              |
 | `COOKIE_SECURE` | `auto`           |

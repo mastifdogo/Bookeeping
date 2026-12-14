@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { formatCents, parseCents, MAX_CENTS } from "../src/money.ts";
 import { csvText } from "../src/files.ts";
 import { validateJournalEntry } from "../src/ledger.ts";
@@ -268,4 +269,33 @@ test("module pages get Ledger's page helpers script, once, at the top of <head>"
 	assert.equal(put("<p>bare</p>"), `${tag}<p>bare</p>`);
 	assert.equal(put(`<head>${tag}</head>`), `<head>${tag}</head>`);
 	assert.equal(put("body { color: red }", ".css"), "body { color: red }");
+});
+
+test("clientAddress trusts X-Forwarded-For only from this machine, and only its last entry", async () => {
+	const { clientAddress } = await import("../src/tls.ts");
+	const req = (remote: string, xff?: string | string[]) =>
+		({ socket: { remoteAddress: remote }, headers: xff === undefined ? {} : { "x-forwarded-for": xff } }) as never;
+	assert.equal(clientAddress(req("192.168.1.9", "10.0.0.1")), "192.168.1.9");
+	assert.equal(clientAddress(req("127.0.0.1", "192.168.1.9")), "192.168.1.9");
+	assert.equal(clientAddress(req("::1", "6.6.6.6, 192.168.1.9")), "192.168.1.9");
+	assert.equal(clientAddress(req("::ffff:127.0.0.1", ["6.6.6.6", "192.168.1.9"])), "192.168.1.9");
+	assert.equal(clientAddress(req("127.0.0.1")), "127.0.0.1");
+	assert.equal(clientAddress(req("127.0.0.1", "not an address")), "127.0.0.1");
+});
+
+test("tlsInfo reads the root's fingerprint and the names; null without a root", async () => {
+	const { tlsInfo } = await import("../src/tls.ts");
+	const { mkdtempSync, writeFileSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const path = await import("node:path");
+	const { X509Certificate } = await import("node:crypto");
+	const dir = mkdtempSync(path.join(tmpdir(), "ledger-tls-"));
+	assert.equal(tlsInfo(path.join(dir, "missing.crt"), path.join(dir, "env")), null);
+	const pem = readFileSync(new URL("./fixtures/tls-root.crt", import.meta.url), "utf8");
+	writeFileSync(path.join(dir, "root.crt"), pem);
+	writeFileSync(path.join(dir, "env"), "HTTP_ADDR=127.0.0.1:8080\nTLS_NAMES=ledger,ledger.lan,192.168.1.20\n");
+	assert.deepEqual(tlsInfo(path.join(dir, "root.crt"), path.join(dir, "env")), {
+		root_sha256: new X509Certificate(pem).fingerprint256,
+		names: ["ledger", "ledger.lan", "192.168.1.20"],
+	});
 });

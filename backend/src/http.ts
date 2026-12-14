@@ -10,6 +10,7 @@ import { createBill, getBill, listBills, payBill, removeBillPayment, updateBill,
 import { closeSession, consoleOpen, emit, installConsole, listen, onSessionClose, withConsoleContext } from "./console.ts";
 import { leaveRootMode, listRootActions, previewAccountDelete, requireRoot, reverseRootAction, RootNotIntactError, rootDeleteAccount, rootDeleteEntry, rootDeleteLine, rootDeleteUser, rootProblems, rootRenameUser, rootUpdateAccount, rootUpdateLine } from "./root.ts";
 import { moveUnreconciledLine, unreconciledSummary } from "./unreconciled.ts";
+import { clientAddress, tlsInfo } from "./tls.ts";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
 import type { App } from "./app.ts";
@@ -414,7 +415,7 @@ function setSessionCookie(c: Ctx, token: string, maxAge: number): void {
 }
 
 function clientIP(req: IncomingMessage): string {
-	return req.socket.remoteAddress ?? "";
+	return clientAddress(req);
 }
 
 // ---------------------------------------------------------------------------
@@ -443,7 +444,8 @@ async function handleLogin(c: Ctx): Promise<void> {
 	if (!isUsername(user) || input.password.length > MAX_PASSWORD_INPUT) throw new BadCredentialsError();
 	const ip = clientIP(c.req);
 	const key = ip + "|" + user;
-	// Behind a reverse proxy on this machine (Caddy, nginx, Tailscale Serve) every client arrives
+	// Ledger's own Caddy passes on the visitor's address (clientAddress). Behind another reverse
+	// proxy on this machine (nginx, Tailscale Serve) that doesn't, every client arrives
 	// from 127.0.0.1: one address for all of them, so the per-address limit would let anyone lock
 	// everyone out. It applies to clients that connect directly.
 	const shared = /^(::ffff:)?127\.|^::1$/.test(ip);
@@ -2235,6 +2237,7 @@ async function updateInfo(c: Ctx) {
 		schedule,
 		next_run_at: next === null ? null : new Date(next).toISOString(),
 		status: await readStatus(c.app.update),
+		https: tlsInfo(),
 	};
 }
 

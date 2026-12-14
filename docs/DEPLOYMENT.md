@@ -7,7 +7,8 @@ export on the NAS.
 ```
 Proxmox host
  └─ LXC "ledger" (Debian 13, 1 core, 512 MB)
-     ├─ ledger.service        :8080   (Node.js, ~60–90 MB RAM)
+     ├─ caddy                 :80, :443  HTTPS, certificate authority of its own
+     ├─ ledger.service        127.0.0.1:8080   (Node.js, ~60–90 MB RAM)
      ├─ postgresql             localhost only
      ├─ /app/csv_data  ◄── bind mount ── TrueNAS dataset (CSV files)
      └─ backups ─────── NFS, from Ledger itself ──► TrueNAS NFS export
@@ -28,6 +29,8 @@ What runs where:
 | `/var/lib/ledger/update-status/` | the updater's last result, written by root, shown in the app |
 | `/var/lib/ledger/modules/` | installed modules (root-owned; see [MODULES.md](MODULES.md)) |
 | `/etc/ledger/ledger.env` | configuration, including the DB password (root:ledger, 0640) |
+| `/usr/local/sbin/ledger-tls` | HTTPS: the certificate's names, Caddy's configuration (see step 7) |
+| `/etc/caddy/ledger/` | Caddy's configuration for Ledger (written by `ledger-tls`) and the public root certificate |
 | `/usr/local/share/ledger/` | `schema.sql`, `grants.sql`, `setup-db.sh`, PostgreSQL tuning |
 | `/app/csv_data/` | the TrueNAS share: CSV uploads/exports |
 
@@ -147,7 +150,9 @@ Using it:
    pct exec <ctid> -- cat /root/ledger-admin-password
    ```
 
-5. Browse to `http://<container-ip>:8080/`, sign in as `admin` with that
+5. Install the container's root certificate on your device (step 7: download
+   `http://<container-ip>/ca.crt`, compare its fingerprint with the console's),
+   then browse to `https://<container-ip>/`, sign in as `admin` with that
    password, and choose your own password or 4-digit passcode when asked;
    the generated one then stops working.
 
@@ -275,7 +280,8 @@ systemctl enable --now ledger ledger-backup.timer ledger-update.timer ledger-upd
 systemctl status ledger
 ```
 
-Open `http://<container-ip>:8080/` and log in.
+Open `https://<container-ip>/` and log in, after installing the root
+certificate (step 7).
 
 Managing users later: an admin does it in the app under **Settings → Users**
 (add, change role, reset password, disable). On the server:
@@ -291,31 +297,105 @@ ledger-user enable bob
 
 Users are never deleted: journal entries record who posted them.
 
-## 7. HTTPS (recommended)
+## 7. HTTPS
 
-Ledger speaks plain HTTP. For access beyond a trusted LAN, put it behind a
-reverse proxy that terminates TLS. With [Caddy](https://caddyserver.com) in
-the same container:
+Ledger is reached only over HTTPS. Inside the container, Caddy listens on
+ports 80 and 443 and passes requests to Ledger, which listens on
+`127.0.0.1:8080` and nowhere else. This is the same set-up as DMS (DocWiki).
+
+The certificate is signed by a certificate authority (CA) that Caddy creates
+**in your container, at its first boot** (or, on a container from before
+HTTPS, when the update that brings it is installed). No two containers share
+one, the template contains none, and nothing outside your network is
+involved.
+
+The price is one step per device: each device that opens Ledger must be told
+once to trust this CA's root certificate. Until then it shows a certificate
+warning.
+
+> **This root can sign a certificate for any name**, not only Ledger's. A
+> device that trusts it would accept a fake `yourbank.com` from whoever holds
+> the root's key, which lives in the container
+> (`/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.key`).
+> Protect the container accordingly, and remove the root from a device when
+> you stop using Ledger.
+
+**1. Read the fingerprint from the console.** It is shown above the login
+prompt, in the login message, and by `ledger-tls fingerprint`. It looks like
+`3B:9F:…:A1` (32 pairs). The same value is on **Settings → Updates**, but
+that page is only proof once the connection is already trusted.
+
+**2. Download the root** on the device, over plain http on purpose (nothing
+is trusted yet): `http://<container-ip>/ca.crt`. It is the only thing served
+without HTTPS; every other http address redirects. It is a certificate, not
+a key.
+
+**3. Compare, then install.** Check the file's SHA-256 against the console
+**before** trusting it:
+
+| Device | Fingerprint | Install |
+|---|---|---|
+| Windows | `certutil -hashfile ledger-root.crt SHA256` (no colons, lower case) | double-click → Install Certificate → Local Machine → **Trusted Root Certification Authorities**, or `certutil -addstore -f Root ledger-root.crt` as administrator |
+| macOS | `openssl x509 -in ledger-root.crt -noout -fingerprint -sha256` | `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ledger-root.crt` |
+| Debian, Ubuntu | as macOS | `sudo cp ledger-root.crt /usr/local/share/ca-certificates/ && sudo update-ca-certificates` |
+| iPhone, iPad | shown in the profile's details | open the address in Safari, Settings → General → VPN & Device Management → install, **then** Settings → General → About → Certificate Trust Settings → enable "Caddy Local Authority" |
+| Android | Trusted credentials → User → the certificate | Settings → Security → Encryption & credentials → Install a certificate → CA certificate |
+
+Firefox keeps its own list on every system: Settings → Privacy & Security →
+Certificates → View Certificates → Authorities → Import, and tick "Trust
+this CA to identify websites". On Linux, Chrome does too.
+
+### Names
+
+A certificate is only valid for the names it lists. First boot lists the
+container's hostname, `<hostname>.lan` and its IP addresses; an address the
+container gets later (a new DHCP lease, Tailscale's `100.x`) is added when
+Caddy next starts. By hand:
 
 ```sh
-apt install -y caddy
-cat >/etc/caddy/Caddyfile <<'EOF'
-ledger.home.example.com {
-	reverse_proxy 127.0.0.1:8080
-}
-EOF
-systemctl reload caddy
+ledger-tls names
+ledger-tls add-name ledger.home.arpa
+ledger-tls remove-name ledger.home.arpa
 ```
 
-Then set `HTTP_ADDR=127.0.0.1:8080` in `/etc/ledger/ledger.env` and
-`systemctl restart ledger`, so the app is reachable only through the proxy.
+Each change rewrites `/etc/caddy/ledger/Caddyfile` (never edit it by hand),
+has Caddy check it and reloads Caddy; if the check fails, nothing changes.
+The names are kept in `TLS_NAMES` in `/etc/ledger/ledger.env`.
 
-Any proxy works (Nginx Proxy Manager, Traefik, OPNsense/HAProxy) as long as it:
+### What renews by itself
 
-- passes the original `Host` header (nginx: `proxy_set_header Host $host;`);
-  Ledger rejects cross-origin writes by comparing `Origin` with `Host`.
-- sends `X-Forwarded-Proto: https`, so the session cookie gets the `Secure`
-  flag (`COOKIE_SECURE=auto`, the default). Or set `COOKIE_SECURE=true`.
+The root lasts 10 years. Caddy renews the 7-day intermediate and the 12-hour
+site certificate by itself, so devices notice nothing. The container's
+clock must be right.
+
+### Backups and a rebuilt container
+
+The CA's key is never in Ledger's backups, and `/var/lib/caddy` should never
+be copied to the NAS. So a container rebuilt from the template has a **new
+root**, which every device must trust again (fingerprint check included);
+remove the old one. Browsers that visited the old container remember for 30
+days that it is HTTPS-only, so they refuse, not just warn, until then. To
+carry the CA over instead, follow "Optional: carry the CA over to a new
+container" in DMS's `docs/https.md`, with `ledger-tls sync` in place of
+`dms tls sync`.
+
+### If Caddy cannot open ports 80 and 443
+
+`journalctl -u caddy` shows `bind: permission denied`: the container needs
+nesting (`pct set <ctid> --features nesting=1`, then `pct reboot <ctid>`). If
+it has it, let every user in the container open low ports:
+`echo 'net.ipv4.ip_unprivileged_port_start=0' > /etc/sysctl.d/90-ledger-ports.conf`,
+then `sysctl --system && systemctl restart caddy`.
+
+### Another proxy instead
+
+Ledger works behind any reverse proxy that passes the original `Host`
+header (Ledger compares `Origin` with `Host` on every write) and sends
+`X-Forwarded-Proto: https` (for the `Secure` cookie flag; or set
+`COOKIE_SECURE=true`). Ledger takes the visitor's address from
+`X-Forwarded-For` only on connections from 127.0.0.1, and only its last
+entry, so the proxy must replace (not append to) what a client sends there,
+as Caddy does. Then `systemctl disable --now caddy`.
 
 ## 8. Backups and restore
 
@@ -553,6 +633,18 @@ Afterwards the old cluster still takes disk space. Once satisfied, remove
 it: `pg_lsclusters` shows it as `15 main … down` (or `16`), and
 `pg_dropcluster 15 main` deletes it. Backups made by PostgreSQL 18 can't be
 restored on a server running an older PostgreSQL; the other way round works.
+
+### The update that brings HTTPS
+
+A container from before HTTPS is moved over by the first update that has
+it: the installer adds Caddy from Debian (`apt-get install caddy`; if that
+fails, nothing changes and the old version keeps running), creates the
+container's certificate authority, sets `HTTP_ADDR=127.0.0.1:8080` and
+starts Caddy. **The old address `http://<container-ip>:8080/` then stops
+answering.** Read the root's fingerprint on the console (or
+`pct exec <ctid> -- ledger-tls fingerprint`), install the root on each
+device (step 7) and open `https://<container-ip>/`. Programs that talk to
+Ledger's API need the root too (`NODE_EXTRA_CA_CERTS`, `curl --cacert`).
 
 ### Automatically (recommended)
 

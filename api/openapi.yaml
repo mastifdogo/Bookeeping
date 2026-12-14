@@ -4777,7 +4777,7 @@ components:
         last_scheduled_for: { type: string, format: date-time, nullable: true }
     UpdateInfo:
       type: object
-      required: [current_version, server_version, updater_installed, repo, schedule, next_run_at, status]
+      required: [current_version, server_version, updater_installed, repo, schedule, next_run_at, status, https]
       properties:
         current_version: { type: string, example: v0.6.0 }
         server_version:
@@ -4799,6 +4799,20 @@ components:
           allOf: [{ $ref: '#/components/schemas/UpdateStatus' }]
           nullable: true
           description: Null until the updater has run once
+        https:
+          type: object
+          nullable: true
+          description: Null when this server is not behind Ledger's Caddy (deploy/ledger-tls)
+          required: [root_sha256, names]
+          properties:
+            root_sha256:
+              type: string
+              example: '3B:9F:...:A1'
+              description: SHA-256 fingerprint of the container's root certificate, which devices trust (served at http://<name>/ca.crt)
+            names:
+              type: array
+              items: { type: string }
+              description: Names and addresses the certificate covers
     ModuleRepo:
       type: object
       additionalProperties: false

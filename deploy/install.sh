@@ -28,6 +28,18 @@ if [ ! -x "$src/lib/ledger/node" ]; then
 	fi
 fi
 
+# HTTPS needs Caddy (deploy/ledger-tls). On an install from before HTTPS it
+# is added here, first, so that if apt fails nothing has changed and the
+# updater keeps the running version. Never while the template is built (no
+# systemd there): its package list has Caddy already.
+if [ -d /run/systemd/system ] && ! command -v caddy >/dev/null 2>&1; then
+	echo "==> installing Caddy (HTTPS)"
+	export DEBIAN_FRONTEND=noninteractive
+	apt-get update -q >/dev/null || { echo "apt-get update failed; nothing was changed" >&2; exit 1; }
+	apt-get install -y -q --no-install-recommends caddy openssl >/dev/null ||
+		{ echo "could not install Caddy; nothing was changed" >&2; exit 1; }
+fi
+
 echo "==> user"
 if ! id ledger >/dev/null 2>&1; then
 	groupadd --system --gid "$LEDGER_UID" ledger
@@ -69,6 +81,7 @@ install -m 0755 "$src/bin/ledger" /usr/local/bin/ledger
 # Backups now run as `ledger backup run` (settings in the app).
 rm -f /usr/local/bin/ledger-backup
 install -m 0755 "$src/deploy/ledger-user.sh" /usr/local/sbin/ledger-user
+install -m 0755 "$src/deploy/ledger-tls" /usr/local/sbin/ledger-tls
 install -d -m 0755 /usr/local/share/ledger
 install -m 0644 "$src/db/schema.sql" "$src/db/grants.sql" /usr/local/share/ledger/
 install -d -m 0755 /usr/local/share/ledger/migrations
@@ -78,6 +91,7 @@ install -m 0755 "$src/deploy/setup-db.sh" /usr/local/share/ledger/setup-db.sh
 install -m 0755 "$src/deploy/migrate-db.sh" /usr/local/share/ledger/migrate-db.sh
 install -m 0755 "$src/deploy/create-org-db.sh" /usr/local/share/ledger/create-org-db.sh
 install -m 0644 "$src/deploy/postgresql-lowmem.conf" /usr/local/share/ledger/
+install -m 0755 "$src/deploy/ledger-motd.sh" /usr/local/share/ledger/motd.sh
 # PostgreSQL 18: the package source, and the upgrade of an older cluster
 # (run by `ledger update run` once after an update, or by hand).
 install -m 0755 "$src/deploy/pgdg.sh" /usr/local/share/ledger/pgdg.sh
@@ -108,6 +122,11 @@ if command -v systemctl >/dev/null 2>&1; then
 		"$src/deploy/ledger-backup-scheduled.service" \
 		"$src/deploy/ledger-backup.timer" "$src/deploy/ledger-update.service" \
 		"$src/deploy/ledger-update.timer" "$src/deploy/ledger-update.path" /etc/systemd/system/
+	# Caddy in front of Ledger: Debian's unit, pointed at Ledger's Caddyfile.
+	install -d /etc/systemd/system/caddy.service.d
+	install -m 0644 "$src/deploy/caddy-ledger.conf" /etc/systemd/system/caddy.service.d/ledger.conf
+	install -d -m 0755 /etc/caddy/ledger
+	systemctl enable caddy.service >/dev/null 2>&1 || true
 	# The updater only acts when the schedule (off by default) or the app asks.
 	systemctl enable ledger-update.timer ledger-update.path >/dev/null 2>&1 || true
 	if systemctl daemon-reload 2>/dev/null; then
@@ -118,6 +137,33 @@ if command -v systemctl >/dev/null 2>&1; then
 		systemctl try-restart ledger-update.path 2>/dev/null || true
 	else
 		echo "    (systemd not running; run systemctl daemon-reload later)"
+	fi
+fi
+
+# HTTPS on a running system (never in the template: first boot does it there,
+# so that every container has its own certificate authority). On an install
+# from before HTTPS this creates the authority, writes the certificate's
+# names and moves Ledger to 127.0.0.1 (the updater restarts it next); on one
+# that has HTTPS already it changes nothing.
+if [ -d /run/systemd/system ] && command -v caddy >/dev/null 2>&1; then
+	echo "==> HTTPS"
+	had=$( [ -s /etc/caddy/ledger/Caddyfile ] && echo yes || echo no)
+	if ! out=$(/usr/local/sbin/ledger-tls setup 2>&1); then
+		# Ledger keeps its old address (HTTP_ADDR is only changed on success).
+		echo "    WARNING: HTTPS could not be set up: $out"
+		echo "    Fix it, then run: ledger-tls setup && systemctl restart caddy ledger"
+		had=failed
+	fi
+	echo "$out" | sed 's/^/    /'
+	systemctl daemon-reload 2>/dev/null || true
+	if [ "$had" != failed ] && { [ "$had" = no ] || ! systemctl is-active --quiet caddy; }; then
+		systemctl restart caddy.service || echo "    WARNING: Caddy did not start: journalctl -u caddy"
+	fi
+	sh /usr/local/share/ledger/motd.sh || true
+	if [ "$had" = no ]; then
+		echo "    Ledger is now at $(/usr/local/sbin/ledger-tls url) (the old http://...:8080/ address stops"
+		echo "    answering once Ledger restarts). Install the root certificate on each device:"
+		echo "    http://$(/usr/local/sbin/ledger-tls names | head -n1)/ca.crt  SHA-256 $(/usr/local/sbin/ledger-tls fingerprint)"
 	fi
 fi
 
@@ -142,8 +188,9 @@ Installed. Next steps (first install):
                    systemctl restart postgresql
   2. Database:     sh /usr/local/share/ledger/setup-db.sh
   3. First user:   ledger-user add <your-name>
-  4. Start:        systemctl enable --now ledger ledger-backup.timer
-  5. Browse to:    http://<container-ip>:8080/
+  4. Start:        systemctl enable --now ledger ledger-backup.timer caddy
+  5. Browse to:    $( [ -x /usr/local/sbin/ledger-tls ] && /usr/local/sbin/ledger-tls url || echo "https://<container-ip>/" )
+                   (first install its root certificate: http://<container-ip>/ca.crt, see docs/DEPLOYMENT.md, "HTTPS")
 
 Upgrade: run this script again from the new release, then: systemctl restart ledger
 NEXT
