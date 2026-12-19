@@ -1,6 +1,14 @@
-// Database backups to an NFS export, reached with Ledger's own NFSv4.2
-// client (nfs.ts), so nothing is mounted and it works in an unprivileged
-// container, on a schedule set in the app. (Ledger up to 0.46 could also back
+// Database backups, on a schedule set in the app, to one of:
+//
+//   - the backup folder: a folder on the NAS that the Proxmox host mounts
+//     and passes into the container at /backup (BACKUP_DIR), with
+//     `sh pve-template.sh backup <ctid> <folder>`. Ledger just writes files
+//     there. When it is mounted it is always used, and the NFS settings below
+//     are ignored. This is the way to set backups up now (README, "Backups").
+//   - an NFS export, reached with Ledger's own NFSv4.2 client (nfs.ts), so
+//     nothing is mounted. The older way, kept until every server has moved
+//     to the backup folder.
+// (Ledger up to 0.46 could also back
 // up to an SMB share, a mounted folder or Google Drive; their settings are
 // dropped when the settings are next read.)
 //
@@ -17,7 +25,7 @@
 // by the ledger user, mode 0700), outside the database.
 
 import { spawn } from "node:child_process";
-import { promises as fsp } from "node:fs";
+import { promises as fsp, statSync } from "node:fs";
 import path from "node:path";
 import pg from "pg";
 import { getTypeParser, withDatabase } from "./db.ts";
@@ -38,6 +46,32 @@ export function backupStateDir(): string {
 	return process.env.BACKUP_STATE_DIR || "/var/lib/ledger/backup";
 }
 
+/**
+ * The backup folder the Proxmox host passes in (BACKUP_DIR, default /backup),
+ * or null when there is none. It must be a mount point: an empty /backup on
+ * the container's own disk is not a backup, so it is never written to.
+ * (BACKUP_DIR_MOUNT_CHECK=0 skips that check, for tests.)
+ */
+export function backupFolder(env: NodeJS.ProcessEnv = process.env): string | null {
+	const dir = path.resolve(env.BACKUP_DIR || "/backup");
+	try {
+		const st = statSync(dir);
+		if (!st.isDirectory()) return null;
+		if (env.BACKUP_DIR_MOUNT_CHECK === "0") return dir;
+		return statSync(path.dirname(dir)).dev !== st.dev ? dir : null;
+	} catch {
+		return null;
+	}
+}
+
+/** The backup folder, when mounted, in place of the NFS export: always on. */
+function withFolder(c: BackupConfig): BackupConfig {
+	const folder = backupFolder();
+	if (folder) c.share = { ...c.share, folder, enabled: true };
+	else delete c.share.folder;
+	return c;
+}
+
 export interface BackupSchedule {
 	enabled: boolean;
 	/** 0 = Sunday ... 6 = Saturday. */
@@ -49,6 +83,12 @@ export interface BackupSchedule {
 
 export interface ShareTarget {
 	enabled: boolean;
+	/**
+	 * Set (never saved) while the host's backup folder is mounted: its path
+	 * (/backup). Backups then go to <folder>/<directory>, and server, share,
+	 * uid and gid are not used.
+	 */
+	folder?: string;
 	/** The NFS server's name or IP address, the export's path (e.g. /mnt/tank/backups) and a folder inside it. */
 	server: string;
 	share: string;
@@ -177,12 +217,12 @@ export async function readConfig(dir: string): Promise<BackupConfig> {
 	const def = defaultConfig();
 	const file = path.join(dir, CONFIG_FILE);
 	const text = await readSmallFile(file);
-	if (text === null) return def;
+	if (text === null) return withFolder(def);
 	let v: Record<string, unknown>;
 	try {
 		v = JSON.parse(text) as Record<string, unknown>;
 	} catch {
-		return def;
+		return withFolder(def);
 	}
 	const obj = (x: unknown) => (x && typeof x === "object" && !Array.isArray(x) ? (x as Record<string, unknown>) : undefined);
 	const c: BackupConfig = {
@@ -199,7 +239,7 @@ export async function readConfig(dir: string): Promise<BackupConfig> {
 		const st = await fsp.stat(file).catch(() => null);
 		if (st && process.getuid?.() === st.uid) await writeConfig(dir, c).catch((e: Error) => log.warn("backup settings: could not drop the old destinations", { err: e.message }));
 	}
-	return c;
+	return withFolder(c);
 }
 
 /**
@@ -222,16 +262,27 @@ export async function readOrgConfig(base: string, db: string): Promise<BackupCon
 	const dir = orgBackupDir(base, db);
 	if ((await readSmallFile(path.join(dir, CONFIG_FILE))) !== null) return readConfig(dir);
 	const main = await readConfig(base);
-	return {
+	return withFolder({
 		schedule: { ...main.schedule },
 		include_csv: main.include_csv,
 		share: { ...main.share, directory: main.share.directory ? `${main.share.directory}/${db}` : db },
-	};
+	});
 }
 
 export async function writeConfig(dir: string, c: BackupConfig): Promise<void> {
 	await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
-	await writeFileAtomic(path.join(dir, CONFIG_FILE), JSON.stringify(c, null, 2) + "\n", 0o600);
+	// The backup folder is found, not chosen: it is never saved, and neither is
+	// the "on" it brings (the NFS export's own switch is kept as it was).
+	const { folder, ...share } = c.share;
+	if (folder) {
+		let before = false;
+		try {
+			before = (JSON.parse((await readSmallFile(path.join(dir, CONFIG_FILE))) ?? "{}") as { share?: { enabled?: unknown } }).share?.enabled === true;
+		} catch {}
+		share.enabled = before && share.server !== "" && share.share !== "";
+	}
+	const saved = share;
+	await writeFileAtomic(path.join(dir, CONFIG_FILE), JSON.stringify({ ...c, share: saved }, null, 2) + "\n", 0o600);
 }
 
 export async function readBackupStatus(dir: string): Promise<BackupStatus> {
@@ -317,7 +368,8 @@ export function checkShare(t: Record<string, unknown>, cur: ShareTarget, err: Va
 	const server = str("server").replace(/^nfs:\/\//, "").replace(/\/+$/, "");
 	const share = str("share").replace(/(.)\/+$/, "$1");
 	const directory = str("directory").replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
-	const check = t.enabled === true || server !== "" || share !== "";
+	// With the backup folder mounted, only the folder inside it and the days kept matter.
+	const check = !cur.folder && (t.enabled === true || server !== "" || share !== "");
 	if (check && !/^[A-Za-z0-9]([A-Za-z0-9.-]{0,252}[A-Za-z0-9])?$|^\[[0-9A-Fa-f:]+\]$/.test(server)) err.add("share.server", "must be the NFS server's name or IP address, e.g. truenas.local or 192.168.1.20");
 	if (check && (!share.startsWith("/") || share.length > 1000 || /[\x00-\x1f]/.test(share))) err.add("share.share", "must be the export's path, e.g. /mnt/tank/backups");
 	if (directory !== "" && (directory.length > 200 || !directory.split("/").every((d) => NAME.test(d) && d !== "." && d !== ".."))) err.add("share.directory", "must be a folder inside the export, e.g. ledger/backups");
@@ -326,17 +378,20 @@ export function checkShare(t: Record<string, unknown>, cur: ShareTarget, err: Va
 		if (!Number.isInteger(t[k]) || (t[k] as number) < 0 || (t[k] as number) > 4294967294) err.add(`share.${k}`, "must be a number from 0 to 4294967294");
 		return t[k] as number;
 	};
-	return { enabled: t.enabled as boolean, server, share, directory, uid: id("uid"), gid: id("gid"), keep_days: t.keep_days as number };
+	const out: ShareTarget = { enabled: t.enabled as boolean, server, share, directory, uid: id("uid"), gid: id("gid"), keep_days: t.keep_days as number };
+	if (cur.folder) Object.assign(out, { folder: cur.folder, enabled: true });
+	return out;
 }
 
 /** Where a backup goes, for messages: server:/export/folder. */
 export function shareLabel(t: ShareTarget): string {
+	if (t.folder) return path.join(t.folder, t.directory);
 	return `${t.server}:${t.share}${t.directory ? `${t.share.endsWith("/") ? "" : "/"}${t.directory}` : ""}`;
 }
 
 /** Checks the export can be written to; reports free space. */
 export async function testShare(t: ShareTarget, workDir: string): Promise<{ ok: boolean; message: string; free_bytes: number | null }> {
-	return testNfs(t, workDir);
+	return t.folder ? testFolder(t) : testNfs(t, workDir);
 }
 
 export interface BackupEntry {
@@ -348,7 +403,7 @@ export interface BackupEntry {
 
 /** The newest backups on the export, for the settings page: folders with their total size. */
 export async function listShareDumps(t: ShareTarget, _workDir: string, limit = 10): Promise<BackupEntry[]> {
-	return listNfsDumps(t, limit).catch(() => []);
+	return (t.folder ? listFolderDumps(t, limit) : listNfsDumps(t, limit)).catch(() => []);
 }
 
 const entryTime = (name: string) => folderTime(name) ?? dumpTime(name) ?? 0;
@@ -378,7 +433,7 @@ export async function fetchShareBackup(t: ShareTarget, _workDir: string, name: s
 	if (!FOLDER_RE.test(name)) throw new Error(`${name} is not a backup folder`);
 	await fsp.rm(dest, { recursive: true, force: true });
 	await fsp.mkdir(dest, { recursive: true, mode: 0o700 });
-	return fetchNfsBackup(t, name, dest);
+	return t.folder ? fetchFolderBackup(t, name, dest) : fetchNfsBackup(t, name, dest);
 }
 
 /** Checks a dump file is a readable pg_dump archive. */
@@ -400,6 +455,124 @@ function foldersOf(items: BackupItem[]): string[] {
 	return [...dirs].sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
 }
 
+// The backup folder the Proxmox host passes in (/backup): plain files.
+
+/** <folder>/<directory>, checked to stay inside the backup folder. */
+function folderDir(t: ShareTarget): string {
+	const root = t.folder!;
+	const dir = path.resolve(root, t.directory);
+	if (dir !== root && !dir.startsWith(root + path.sep)) throw new Error(`${t.directory} is outside the backup folder`);
+	return dir;
+}
+
+/** Why the backup folder can't be written, and what to do about it on the host. */
+function folderHint(e: NodeJS.ErrnoException): string {
+	if (e.code === "EACCES" || e.code === "EPERM" || e.code === "EROFS") {
+		return ` On the Proxmox host, make the folder writable by Ledger's user (uid 990 in the container, 100990 on the host): chown -R 100990:100990 <the folder>, or map all users to it on the NAS; and check the mount isn't read-only (pct config <ctid>).`;
+	}
+	if (e.code === "ENOSPC") return " The NAS is full.";
+	if (e.code === "EIO" || e.code === "ESTALE" || e.code === "ETIMEDOUT") return " The NAS may be off or unreachable from the Proxmox host.";
+	return "";
+}
+
+async function onFolder<T>(fn: () => Promise<T>): Promise<T> {
+	try {
+		return await fn();
+	} catch (e) {
+		(e as Error).message += folderHint(e as NodeJS.ErrnoException);
+		throw e;
+	}
+}
+
+async function testFolder(t: ShareTarget): Promise<{ ok: boolean; message: string; free_bytes: number | null }> {
+	try {
+		return await onFolder(async () => {
+			const dir = folderDir(t);
+			await fsp.mkdir(dir, { recursive: true, mode: 0o750 });
+			const probe = path.join(dir, `.ledger-write-test-${process.pid}`);
+			await fsp.writeFile(probe, "ok");
+			await fsp.rm(probe, { force: true });
+			const st = await fsp.statfs(dir).catch(() => null);
+			const free = st ? st.bavail * st.bsize : null;
+			return { ok: true, message: `${dir} is writable${free !== null ? `; ${(free / 1024 ** 3).toFixed(1)} GiB free` : ""}.`, free_bytes: free };
+		});
+	} catch (e) {
+		return { ok: false, message: `Can't write to ${shareLabel(t)}: ${(e as Error).message}`, free_bytes: null };
+	}
+}
+
+async function folderTreeSize(dir: string, depth = 0): Promise<number> {
+	let size = 0;
+	for (const e of await fsp.readdir(dir, { withFileTypes: true })) {
+		const p = path.join(dir, e.name);
+		if (e.isDirectory()) size += depth < 5 ? await folderTreeSize(p, depth + 1) : 0;
+		else if (e.isFile()) size += (await fsp.stat(p)).size;
+	}
+	return size;
+}
+
+async function listFolderDumps(t: ShareTarget, limit: number): Promise<BackupEntry[]> {
+	const dir = folderDir(t);
+	const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+	const out: BackupEntry[] = [];
+	for (const e of entries) {
+		const isDir = e.isDirectory() && FOLDER_RE.test(e.name);
+		const isDump = e.isFile() && DUMP_RE.test(e.name) && e.name.endsWith(".dump");
+		if (!isDir && !isDump) continue;
+		const st = await fsp.stat(path.join(dir, e.name));
+		out.push({ name: e.name, size_bytes: isDir ? 0 : st.size, modified_at: st.mtime.toISOString() });
+	}
+	const list = newestFirst(out).slice(0, limit);
+	for (const b of list) if (FOLDER_RE.test(b.name)) b.size_bytes = await folderTreeSize(path.join(dir, b.name));
+	return list;
+}
+
+async function fetchFolderBackup(t: ShareTarget, name: string, dest: string): Promise<void> {
+	const top = path.join(folderDir(t), name);
+	const st = await fsp.lstat(top).catch(() => null);
+	if (!st?.isDirectory()) throw new Error(`${name} is no longer in ${shareLabel(t)}`);
+	const walk = async (from: string, local: string, depth: number): Promise<void> => {
+		await fsp.mkdir(local, { recursive: true, mode: 0o700 });
+		for (const e of await fsp.readdir(from, { withFileTypes: true })) {
+			if (!SAFE_NAME.test(e.name)) continue;
+			// Links are skipped: only what Ledger itself wrote is read back.
+			if (e.isDirectory()) {
+				if (depth < 10) await walk(path.join(from, e.name), path.join(local, e.name), depth + 1);
+			} else if (e.isFile()) await fsp.copyFile(path.join(from, e.name), path.join(local, e.name));
+		}
+	};
+	await walk(top, dest, 0);
+}
+
+async function copyToFolder(folder: string, items: BackupItem[], t: ShareTarget, now: number): Promise<string> {
+	return onFolder(async () => {
+		const dir = folderDir(t);
+		await fsp.mkdir(dir, { recursive: true, mode: 0o750 });
+		// Copy into a temporary folder, then rename it, so a half-written backup never looks complete.
+		const tmp = path.join(dir, `.${folder}.tmp`);
+		await fsp.rm(tmp, { recursive: true, force: true });
+		await fsp.mkdir(tmp, { mode: 0o750 });
+		for (const d of foldersOf(items)) await fsp.mkdir(path.join(tmp, d), { recursive: true, mode: 0o750 });
+		for (const it of items) await fsp.copyFile(it.src, path.join(tmp, it.rel));
+		// A backup started in the same second (by hand, twice) replaces the first.
+		await fsp.rm(path.join(dir, folder), { recursive: true, force: true });
+		await fsp.rename(tmp, path.join(dir, folder));
+		let removed = 0;
+		for (const e of await fsp.readdir(dir, { withFileTypes: true })) {
+			if (e.name === folder) continue;
+			const at = e.isDirectory() ? folderTime(e.name) : DUMP_RE.test(e.name) ? dumpTime(e.name) : null;
+			if (at !== null && now - at > t.keep_days * 86_400_000) {
+				await fsp.rm(path.join(dir, e.name), { recursive: true, force: true });
+				if (isBackupFolder(e.name)) removed++;
+			}
+		}
+		return `Saved ${folder} to ${dir}${removed ? `; removed ${removed} older than ${t.keep_days} days` : ""}.`;
+	});
+}
+
+/** Copies a backup folder's files to wherever this organization's backups go. */
+const copyOut = (folder: string, items: BackupItem[], t: ShareTarget, now: number) => (t.folder ? copyToFolder(folder, items, t, now) : copyToNfs(folder, items, t, now));
+
 // An NFS export, through Ledger's own NFSv4.2 client.
 
 /**
@@ -409,6 +582,8 @@ function foldersOf(items: BackupItem[]): string[] {
  * organization's admin could reach another's backups on the same export.
  */
 export function nfsPlaceChanged(next: ShareTarget, cur: ShareTarget): boolean {
+	// In the backup folder, only the folder inside it can change.
+	if (cur.folder) return next.directory !== cur.directory;
 	// Turning backups off, or clearing the export, is no new place to write to.
 	if (!next.enabled && !next.server && !next.share) return false;
 	return (["server", "share", "directory", "uid", "gid"] as const).some((k) => next[k] !== cur[k]);
@@ -756,8 +931,8 @@ export async function runBackup(o: BackupOptions): Promise<BackupOutcome> {
 			const settingsItems: BackupItem[] = [{ src: path.join(settingsDir, SETTINGS_FILE), rel: SETTINGS_FILE }];
 			for (const t of targets) {
 				try {
-					const messages = [await copyToNfs(name, items, config.share, now())];
-					await copyToNfs(settingsName, settingsItems, config.share, now());
+					const messages = [await copyOut(name, items, config.share, now())];
+					await copyOut(settingsName, settingsItems, config.share, now());
 					messages.push(`Settings saved beside it as ${settingsName}.`);
 					const parts = ["the database dump"];
 					if (csvs.length) parts.push(`${csvs.length} CSV ${csvs.length === 1 ? "copy" : "copies"} (general ledger${csvs.length > dumps.length ? " and modules" : ""})`);
@@ -771,7 +946,7 @@ export async function runBackup(o: BackupOptions): Promise<BackupOutcome> {
 			}
 			const okCount = status.results.filter((r) => r.ok).length;
 			status.state = okCount === targets.length ? "ok" : okCount > 0 ? "warning" : "error";
-			const label = (_t: string) => "the NFS export";
+			const label = (_t: string) => (config.share.folder ? "the backup folder" : "the NFS export");
 			status.message =
 				status.state === "ok"
 					? `Backed up to ${status.results.map((r) => label(r.target)).join(" and ")}.`
@@ -818,7 +993,7 @@ export async function runBackup(o: BackupOptions): Promise<BackupOutcome> {
 }
 
 /** What every place says while no NFS export is set. */
-export const BACKUPS_OFF = "Backups are off until an NFS export is set under Settings → Backups.";
+export const BACKUPS_OFF = "Backups are off until a backup folder on the NAS is passed in from the Proxmox host (sh pve-template.sh backup <ctid> <folder>), or an NFS export is set under Settings → Backups.";
 
 /**
  * Tells an organization's dashboard that its backups are off, unless it
@@ -879,8 +1054,9 @@ export function nextBackupTime(c: BackupConfig, now = Date.now()): string | null
 // ---------------------------------------------------------------------------
 
 export const BACKUP_USAGE = `usage:
-  ledger backup run            back up every organization now, each to the NFS export its admins set in the app
-                               (one with none gets a local copy on the server instead)
+  ledger backup run            back up every organization now, to the backup folder the Proxmox host passes
+                               in (/backup), or else to the NFS export its admins set in the app
+                               (one with neither gets a local copy on the server instead)
   ledger backup run --if-due   only the organizations whose schedule says so (ledger-backup.timer)`;
 
 export async function runBackupCommand(args: string[]): Promise<void> {

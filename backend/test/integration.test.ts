@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import pg from "pg";
 import path from "node:path";
@@ -16,7 +16,7 @@ import { fileOldHandoffs } from "../src/module-files.ts";
 import { fakeGitHub } from "./fake-github.ts";
 import { today } from "../src/date.ts";
 import { postItem } from "../src/dashboard.ts";
-import { BACKUPS_OFF, fetchShareBackup, localCopy, noticeBackupsOff, orgBackupDir, readBackupStatus, readConfig, readOrgConfig, runBackup, writeConfig } from "../src/backup.ts";
+import { BACKUPS_OFF, backupFolder, fetchShareBackup, localCopy, noticeBackupsOff, orgBackupDir, readBackupStatus, readConfig, readOrgConfig, runBackup, writeConfig } from "../src/backup.ts";
 import { startFakeNfs } from "./fake-nfs.ts";
 import { fakeAi, fakeGmail, fakeMail } from "./fake-services.ts";
 import { fakeDocwiki } from "./fake-docwiki.ts";
@@ -1591,7 +1591,7 @@ test("backups: settings, the NFS export, and backups off without one", async (t)
 	assert.equal(r.json().config.share.enabled, false);
 	r = await call("POST", "/backups/run");
 	expectStatus(r, 409);
-	assert.match(r.text, /Backups are off until an NFS export is set/);
+	assert.match(r.text, /Backups are off until a backup folder on the NAS is passed in/);
 
 	const settings = {
 		schedule: { enabled: true, days: [1, 3, 5], time: "01:15", timezone: "America/Winnipeg" },
@@ -1713,6 +1713,78 @@ test("backups: with no NFS export, a local copy is kept for updates (the two new
 	const dump = async (f: string) => writeFile(f, "PGDMP local");
 	for (const day of ["01", "02", "03"]) await localCopy(app.backup.dir, app.backup.databaseUrl, Date.parse(`2026-11-${day}T10:00:00Z`), "UTC", dump);
 	assert.deepEqual((await readdir(path.join(app.backup.dir, "local"))).sort(), ["ledger-2026-11-02_10-00-00+0000.dump", "ledger-2026-11-03_10-00-00+0000.dump"]);
+});
+
+test("backups: the backup folder the Proxmox host passes in", async (t) => {
+	const ta = await setupTestApp(t);
+	if (!ta) return;
+	const { app, call } = ta;
+	await mkdir(app.backup.dir, { mode: 0o700 });
+	const folder = await mkdtemp(path.join(tmpdir(), "ledger-backup-folder-"));
+	const prev = { dir: process.env.BACKUP_DIR, check: process.env.BACKUP_DIR_MOUNT_CHECK };
+	process.env.BACKUP_DIR = folder;
+	t.after(async () => {
+		for (const [k, v] of [["BACKUP_DIR", prev.dir], ["BACKUP_DIR_MOUNT_CHECK", prev.check]] as const) {
+			if (v === undefined) delete process.env[k];
+			else process.env[k] = v;
+		}
+		await rm(folder, { recursive: true, force: true });
+	});
+
+	// A folder that isn't a mount point is on the container's own disk: not a backup, never used.
+	assert.equal(backupFolder(), null);
+	let r = await call("GET", "/backups");
+	assert.equal(r.json().config.share.enabled, false);
+	process.env.BACKUP_DIR_MOUNT_CHECK = "0";
+	assert.equal(backupFolder(), folder);
+
+	// Mounted: backups are on with nothing set in the app, and go to <folder>/<directory>.
+	r = await call("GET", "/backups");
+	assert.equal(r.json().config.share.enabled, true);
+	assert.equal(r.json().config.share.folder, folder);
+	r = await call("POST", "/backups/share/test", { enabled: true, server: "", share: "", directory: "ledger-backups", uid: 990, gid: 990, keep_days: 30 });
+	assert.equal(r.json().ok, true, r.text);
+	assert.match(r.json().message, /is writable/);
+	// Only the folder inside it and the days kept are settings; the NFS fields may stay empty.
+	r = await call("PUT", "/backups/config", { share: { enabled: true, server: "", share: "", directory: "books", uid: 990, gid: 990, keep_days: 3 } });
+	expectStatus(r, 200);
+	assert.equal(r.json().config.share.directory, "books");
+	expectStatus(await call("PUT", "/backups/config", { share: { enabled: true, server: "", share: "", directory: "../out", uid: 990, gid: 990, keep_days: 3 } }), 422);
+	// The folder itself is found, never saved: unmounted, the saved settings say backups are off.
+	const saved = JSON.parse(await readFile(path.join(app.backup.dir, "config.json"), "utf8"));
+	assert.equal(saved.share.folder, undefined);
+	assert.equal(saved.share.enabled, false);
+
+	const dump = async (f: string) => writeFile(f, "PGDMP fake dump");
+	// An old backup, past the days kept, goes after the next one.
+	await mkdir(path.join(folder, "books", "ledger-2020-01-01_00-00-00+0000"), { recursive: true });
+	let out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", dump });
+	assert.equal(out.status.state, "ok", out.status.message);
+	assert.match(out.status.message, /backup folder/);
+	const names = await readdir(path.join(folder, "books"));
+	const made = names.filter((n) => n.startsWith("ledger-"));
+	assert.equal(made.length, 1, names.join(", "));
+	assert.ok(names.some((n) => n.startsWith("settings-")));
+	assert.ok(!names.some((n) => n.endsWith(".tmp")));
+	assert.deepEqual((await readdir(path.join(folder, "books", made[0]!))).sort(), ["general-ledger.csv", "ledger.dump"]);
+	const info = (await call("GET", "/backups")).json();
+	assert.deepEqual(info.share_files.map((f: any) => f.name), made);
+
+	// Fetched back for a restore; a link planted in the folder is not followed.
+	await symlink("/etc/passwd", path.join(folder, "books", made[0]!, "passwd"));
+	const fetched = path.join(app.backup.dir, "restore-test");
+	await fetchShareBackup((await readConfig(app.backup.dir)).share, "", made[0]!, fetched);
+	assert.deepEqual((await readdir(fetched)).sort(), ["general-ledger.csv", "ledger.dump"]);
+	await rm(fetched, { recursive: true });
+
+	// A folder Ledger can't write to: a failed backup that says what to do on the host.
+	await chmod(path.join(folder, "books"), 0o500);
+	if (process.getuid?.() !== 0) {
+		out = await runBackup({ dir: app.backup.dir, databaseUrl: app.backup.databaseUrl, trigger: "manual", dump });
+		assert.equal(out.status.state, "error");
+		assert.match(out.status.message, /chown -R 100990:100990/);
+	}
+	await chmod(path.join(folder, "books"), 0o700);
 });
 
 test("users and roles", async (t) => {

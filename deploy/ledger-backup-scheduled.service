@@ -21,9 +21,11 @@ NoNewPrivileges=yes
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ProtectSystem=strict
-# Settings, status and the temporary dump. The backup goes over the network to
-# the NFS export, so nothing else on this machine is written.
+# Settings, status and the temporary dump; and the backup folder the Proxmox
+# host passes in (/backup), when there is one. Without it the backup goes over
+# the network to the NFS export, so nothing else on this machine is written.
 ReadWritePaths=/var/lib/ledger/backup
+ReadWritePaths=-/backup
 ProtectHome=yes
 PrivateTmp=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

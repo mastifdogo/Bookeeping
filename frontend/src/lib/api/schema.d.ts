@@ -3821,9 +3821,14 @@ export interface components {
             /** @example America/Toronto */
             timezone: string;
         };
-        /** @description The NFS export backups go to; Ledger connects to it itself (NFSv4.2). While disabled, backups are off. */
+        /** @description Where backups go. While the Proxmox host passes a backup folder in (/backup), `folder` is set and backups go to <folder>/<directory>, always on; server, share, uid and gid are then unused. Otherwise the NFS export, which Ledger connects to itself (NFSv4.2); while it is disabled, backups are off. */
         ShareTarget: {
             enabled: boolean;
+            /**
+             * @description The backup folder passed in from the Proxmox host, when mounted (never saved)
+             * @example /backup
+             */
+            folder?: string;
             /**
              * @description Server name or IP address
              * @example truenas.local

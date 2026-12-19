@@ -31,6 +31,8 @@ ReadWritePaths=/app/csv_data
 ReadWritePaths=-/var/lib/ledger/update-config
 # Backup settings and "Back up now" (which sends to the NFS export over the network).
 ReadWritePaths=-/var/lib/ledger/backup
+# The backup folder the Proxmox host passes in (README, "Backups"), when there is one.
+ReadWritePaths=-/backup
 # AI and Gmail settings (API keys, OAuth tokens): Settings → AI / Gmail.
 ReadWritePaths=-/var/lib/ledger/integrations
 ProtectHome=yes

@@ -41,8 +41,11 @@
 	let shareTest = $state<{ ok: boolean; message: string } | null>(null);
 
 	const running = $derived(info.status.state === 'running');
-	/** Backups go to the NFS export only: without one (saved and turned on) they are off. */
+	/** The backup folder the Proxmox host passes in (/backup), when mounted: then it is where backups go. */
+	const folder = $derived(info.config.share.folder ?? '');
+	/** Without the backup folder or an NFS export (saved and turned on), backups are off. */
 	const off = $derived(!info.config.share.enabled);
+	const where = $derived(folder ? 'backup folder' : 'NFS export');
 	const fmt = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleString() : '—');
 	const size = (b: number | null) => (b === null ? '' : b < 1024 * 1024 ? `${(b / 1024).toFixed(0)} KiB` : `${(b / 1024 / 1024).toFixed(1)} MiB`);
 	const stateBadge: Record<string, [string, string]> = {
@@ -77,11 +80,16 @@
 		});
 	};
 
-	const body = () => ({ schedule: form.schedule, include_csv: form.include_csv, share: form.share });
+	// The backup folder is found by the server, never sent back.
+	const shareBody = () => {
+		const { folder: _f, ...share } = form.share;
+		return share;
+	};
+	const body = () => ({ schedule: form.schedule, include_csv: form.include_csv, share: shareBody() });
 
 	const testShare = () =>
 		act(async () => {
-			shareTest = unwrap(await api().POST('/backups/share/test', { body: form.share }));
+			shareTest = unwrap(await api().POST('/backups/share/test', { body: shareBody() }));
 		});
 
 	// Restore: the backups that can be restored are listed when the card is opened.
@@ -239,15 +247,18 @@
 {/if}
 
 <p class="muted">
-	Backups of <strong>{orgName}</strong> go to an NFS export on a NAS or another server. Each organization has its own schedule and
-	folder there, and backs up and restores only its own books; its admins manage them here.
+	Backups of <strong>{orgName}</strong> go to a folder on the NAS: the backup folder the Proxmox host passes in, or an NFS
+	export. Each organization has its own schedule and folder there, and backs up and restores only its own books; its admins
+	manage them here.
 </p>
 
 <ErrorNotice {error} />
 {#if saved}<div class="notice ok">Settings saved.</div>{/if}
 {#if info.available && off}
 	<div class="notice warn" role="status">
-		<strong>Backups are off</strong> until an NFS export is set below{info.can_change_folder ? '' : ' (an admin of the main books chooses it)'}.
+		<strong>Backups are off</strong> until a backup folder on the NAS is passed in from the Proxmox host
+		(<code>sh pve-template.sh backup &lt;ctid&gt; &lt;folder&gt;</code>, see the README), or an NFS export is set
+		below{info.can_change_folder ? '' : ' (an admin of the main books chooses it)'}.
 		Until then Ledger keeps only a copy on this server before each update, on the same disk as the books.
 	</div>
 {/if}
@@ -261,12 +272,12 @@
 			{info.status.message || (off ? 'Backups are off.' : 'No backup has run yet.')}
 		</div>
 		<span class="spacer"></span>
-		<button class="primary" onclick={runNow} disabled={busy || running || !info.available || off} title={off ? 'Set an NFS export first' : undefined}>Back up now</button>
+		<button class="primary" onclick={runNow} disabled={busy || running || !info.available || off} title={off ? 'Set up the backup folder first' : undefined}>Back up now</button>
 	</div>
 	{#if info.status.results.length}
 		<ul class="results">
 			{#each info.status.results as r (r.target)}
-				<li class:bad={!r.ok}>{r.ok ? '✓' : '✗'} <strong>NFS export</strong>: {r.message}</li>
+				<li class:bad={!r.ok}>{r.ok ? '✓' : '✗'} <strong>{folder ? 'Backup folder' : 'NFS export'}</strong>: {r.message}</li>
 			{/each}
 		</ul>
 	{/if}
@@ -308,6 +319,33 @@
 		</p>
 	</section>
 
+	{#if folder}
+	<section class="card">
+		<h2>Backup folder</h2>
+		<p class="muted small">
+			The Proxmox host mounts the NAS and passes a folder of it into this container at <code>{folder}</code>. Ledger
+			writes each backup there as ordinary files, and removes ones older than you choose. While it is there, backups are on
+			and the NFS export settings are not used. To move or remove it, change the mount point on the Proxmox host.
+		</p>
+		<div class="row">
+			<label style="flex:1; min-width:12rem">Folder inside it <input bind:value={form.share.directory} placeholder="ledger-backups" autocomplete="off" readonly={!info.can_change_folder} /></label>
+			<label>Keep for (days) <input type="number" min="1" max="3650" bind:value={form.share.keep_days} required style="width:7rem" /></label>
+			<button type="button" onclick={testShare} disabled={busy || !info.available}>Test</button>
+		</div>
+		<p class="muted small">Shown as <code>{folder}{form.share.directory ? '/' + form.share.directory : ''}</code>.</p>
+		{#if shareTest}<div class="notice {shareTest.ok ? 'ok' : 'error'}">{shareTest.message}</div>{/if}
+		{#if info.share_files.length}
+			<h3 class="small muted">Newest backups in the folder (one folder each, named with its date and time)</h3>
+			<table class="files">
+				<tbody>
+					{#each info.share_files as f (f.name)}
+						<tr><td class="mono">{f.name}</td><td class="num">{size(f.size_bytes)}</td></tr>
+					{/each}
+				</tbody>
+			</table>
+		{/if}
+	</section>
+	{:else}
 	<section class="card">
 		<h2>
 			<label class="inline big"><input type="checkbox" bind:checked={form.share.enabled} disabled={!info.can_change_folder && !info.config.share.server} /> NFS export</label>
@@ -369,10 +407,11 @@
 			</table>
 		{/if}
 	</section>
+	{/if}
 
 	<p>
 		<button class="primary" disabled={busy || !info.available || form.schedule.days.length === 0}>Save settings</button>
-		<span class="muted small">Backups contain all your books and password hashes; keep the export private.</span>
+		<span class="muted small">Backups contain all your books and password hashes; keep the {where} private.</span>
 	</p>
 </form>
 
@@ -405,7 +444,7 @@
 		{:else}
 			{#each restoreProblems as p (p)}<p class="warn-text small">{p}</p>{/each}
 			{#if restorable.length === 0 && !info.upload}
-				<p>{off ? 'Backups are off, so there are none to choose.' : 'No backups were found on the NFS export.'} You can upload a dump file below.</p>
+				<p>{off ? 'Backups are off, so there are none to choose.' : `No backups were found in the ${where}.`} You can upload a dump file below.</p>
 			{/if}
 			{#if restorable.length > 0 || info.upload}
 				<div class="row">
@@ -452,7 +491,7 @@
 			{/if}
 			<p class="muted small">
 				The <code>ledger.dump</code> from one of this organization's backup folders (for example copied
-				off the NFS export). Ledger checks it, then you choose it above and confirm.
+				off the NAS). Ledger checks it, then you choose it above and confirm.
 			</p>
 			<h3>Restore settings</h3>
 			{#if settingsDone}<div class="notice ok">{settingsDone}</div>{/if}
@@ -473,7 +512,7 @@
 				</div>
 				<p class="muted small">
 					Puts back this organization's module settings and backup schedule as they were then. The books aren't touched, and
-					where backups go (the NFS export) stays as it is.
+					where backups go (the {where}) stays as it is.
 				</p>
 			{/if}
 		{/if}

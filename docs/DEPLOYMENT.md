@@ -431,6 +431,12 @@ as Caddy does. Then `systemctl disable --now caddy`.
 
 ## 8. Backups and restore
 
+**The way to set backups up now:** have the Proxmox host pass a folder on
+the NAS into the container at `/backup` (`sh pve-template.sh backup <ctid>
+<folder>`). Step by step, with restore and troubleshooting:
+[BACKUP-FOLDER.md](BACKUP-FOLDER.md). While it is mounted, it is where
+backups go and the NFS export settings below are not used.
+
 Backups are set up in the app under **Settings → Backups**, and go to an
 NFS export only. Until one is set, backups are off: the Backups page and the
 dashboard say so, **Back up now** is turned off, and `ledger backup run`

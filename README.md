@@ -48,7 +48,7 @@ The script will:
 - create an unprivileged container (`nesting=1`) with the CSV directory
   bind-mounted at `/app/csv_data`, owned by the mapped service UID (100990)
 - install PostgreSQL (tuned for a small container), Ledger, the systemd service
-  and the backup timer (backups go to an NFS export set under Settings → Backups)
+  and the backup timer (backups go to the backup folder: see "Backups" below)
 - create the database with a restricted app role, plus the admin user
 - start everything and check `/api/v1/health` and that the share is writable
 
@@ -184,7 +184,7 @@ backend/src/dashboard.ts  Dashboard summary, notifications and to-dos
 backend/src/reconcile.ts  Reconciling accounts against statements
 backend/src/bills.ts      Bills: entered, changed, paid (in parts) and voided
 backend/src/statement-reading.ts  A statement is read (from what was already extracted, else by the AI); its lines are matched to the books
-backend/src/backup.ts     `ledger backup run`: dumps to an NFS export (a local copy while none is set)
+backend/src/backup.ts     `ledger backup run`: dumps to the backup folder (/backup) or an NFS export (a local copy while neither is set)
 backend/src/nfs.ts        A small NFSv4.2 client (no mount needed) for backups to an NFS export
 backend/src/restore.ts    Settings → Backups → Restore (per organization): the app's part and root's (`ledger update run`)
 backend/src/module-settings.ts  Module settings declared in ledger-module.json
@@ -731,14 +731,26 @@ Documents and is no longer offered when starting a reconciliation.
 
 ### Backups
 
-**Settings → Backups** sends database backups to an NFS export (TrueNAS,
-Synology, any NFSv4.2 server; Ledger connects to it itself, nothing is
-mounted) on a schedule you choose, with **Back up now** and the result of the
-last run. Until an export is set, backups are off: the page and the
-dashboard say so, and Ledger keeps only a copy on the server itself before
-each update. (Ledger 0.46 and earlier could also back up to an SMB share, a
-mounted folder or Google Drive; those settings are dropped on upgrade.) Each backup also carries CSV copies: the General Ledger and
-each module's data, readable in any spreadsheet. Details:
+Backups go to a folder on your NAS that the Proxmox host passes into the
+container at `/backup`:
+
+```sh
+sh pve-template.sh backup <ctid> /mnt/pve/nas/ledger   # on the Proxmox host
+pct reboot <ctid>
+```
+
+Ledger then writes each backup there as plain files, on the schedule set
+under **Settings → Backups** and before every update, and keeps them as long
+as you choose. The container needs no NFS of its own. The whole setup, from
+the NAS's share to a restore, step by step:
+**[docs/BACKUP-FOLDER.md](docs/BACKUP-FOLDER.md)**.
+
+Until a backup folder is passed in, **Settings → Backups** can still send
+backups to an NFS export itself (the older way: Ledger talks NFSv4.2 over
+the network, nothing mounted). With neither, backups are off: the page and
+the dashboard say so, and Ledger keeps only a copy on the server itself
+before each update. Each backup also carries CSV copies: the General Ledger
+and each module's data, readable in any spreadsheet. More:
 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md#8-backups-and-restore).
 
 ### Sidebar, settings and panes
